@@ -1,34 +1,74 @@
 @startuml transaction-sequence-deposit
-title Пополнение (deposit): init → confirm → асинхронная финализация через Kafka
+title Пополнение (deposit): init → confirm (операция + outbox) → Payment Provider → идемпотентная финализация
 
 actor "Клиент" as Client
 participant "individuals-api" as Ind
 participant "transaction-service" as TS
 database "PostgreSQL (shards)" as DB
+participant "OutboxPublisher" as OP
 queue "Kafka" as K
+participant "Payment Provider\n(эмулятор)" as PP
 participant "Kafka consumer\n(transaction-service)" as Cons
 
 == init: только расчёт, без записи в БД ==
 Client -> Ind : POST /transactions/deposit/init
-Ind -> Ind : валидация пользователя (JWT)
-Ind -> TS : Feign: init deposit
+Ind -> Ind : валидация пользователя
+Ind -> TS : Feign: init deposit (traceparent)
 TS -> DB : чтение кошелька и валюты (read-only)
 TS --> Ind : условия: комиссия, доступность, итоговая сумма
 Ind --> Client : 200 Условия пополнения
 
-== confirm: создание PENDING и событие в Kafka ==
-Client -> Ind : POST /transactions/deposit/confirm
+== confirm: одна транзакция БД (операция + outbox) ==
+Client -> Ind : POST /transactions/deposit/confirm + Idempotency-Key
 Ind -> Ind : валидация пользователя
 Ind -> TS : Feign: confirm deposit
-TS -> DB : INSERT transaction (status=PENDING)
-TS -> K : produce DepositRequested
+TS -> TS : повторная проверка условий (кошелёк, валюта, сумма)
+TS -> DB : BEGIN
+TS -> DB : INSERT transaction (PENDING, idempotency_key)
+TS -> DB : INSERT outbox_events (payload, topic, traceparent)
+TS -> DB : COMMIT
+TS -> TS : transactionId → MDC (все логи операции)
 TS --> Ind : 200 status=PENDING, transactionId
 Ind --> Client : 200 status=PENDING, transactionId
 
-== finalize: асинхронно через Kafka ==
-K -> Cons : DepositCompleted
-Cons -> DB : UPDATE wallets SET balance += amount
-Cons -> DB : UPDATE transaction SET status=COMPLETED
+note over TS, DB
+  Повтор confirm с тем же Idempotency-Key
+  возвращает исходный transactionId и статус
+  без новой записи и движения денег:
+  уникальное ограничение (user_uid, type, idempotency_key).
+end note
+
+== OutboxPublisher: доставка события с ретраями ==
+OP -> DB : SELECT outbox_events WHERE sent_at IS NULL
+OP -> K : produce DepositRequested (+ traceparent)
+K --> OP : ack
+OP -> DB : UPDATE outbox_events SET sent_at = now()
+
+note over OP, DB
+  Если Kafka недоступна — отправка повторяется.
+  Операция и событие уже зафиксированы вместе,
+  поэтому «списано, но сообщение потеряно» невозможно.
+end note
+
+== Payment Provider: внешняя обработка платежа ==
+K -> PP : DepositRequested (transactionId)
+PP -> PP : провести платёж
+PP -> K : DepositCompleted (transactionId)
+
+== finalize: идемпотентная обработка результата ==
+K -> Cons : DepositCompleted (traceparent)
+Cons -> DB : BEGIN
+Cons -> DB : SELECT transaction FOR UPDATE
+alt status != PENDING
+  Cons -> DB : ROLLBACK (изменений нет)
+  Cons -> K : ack (повтор — no-op)
+else status = PENDING
+  Cons -> DB : UPDATE wallets SET balance = balance + amount\nWHERE wallet_uid = ? AND status = 'ACTIVE'
+  Cons -> DB : UPDATE transaction SET status = COMPLETED
+  Cons -> DB : COMMIT
+  Cons -> K : ack (только после commit)
+end
+
 Client -> Ind : GET /transactions/{id}/status
 Ind -> TS : Feign: статус
 TS -> DB : SELECT transaction

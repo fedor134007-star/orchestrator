@@ -1,5 +1,5 @@
 @startuml transaction-data-model
-title Модель данных transaction-service
+title Модель данных transaction-service (шардирование и outbox)
 
 hide circle
 skinparam linetype ortho
@@ -47,21 +47,50 @@ entity "transactions" as t {
   target_wallet_uid : UUID
   payment_method_id : BIGINT
   failure_reason : VARCHAR(256)
+  idempotency_key : VARCHAR(64)
+}
+
+entity "outbox_events" as ob {
+  * id : UUID <<PK>>
+  --
+  aggregate_id : UUID
+  topic : VARCHAR(128)
+  payload : TEXT
+  trace_context : VARCHAR(256)
+  created_at : TIMESTAMP
+  sent_at : TIMESTAMP
+  attempts : INT
 }
 
 wt ||--o{ w : "wallet_type_uid"
 w ||--o{ t : "wallet_uid"
 
-note bottom of t
-  type: PostgreSQL ENUM
-  payment_type = DEPOSIT | WITHDRAWAL | TRANSFER
-  target_wallet_uid заполняется только для TRANSFER,
-  payment_method_id — для DEPOSIT / WITHDRAWAL.
+note bottom of wt
+  wallet_types — справочник: broadcast
+  (копия на каждом шарде), меняется
+  только миграциями.
 end note
 
 note bottom of w
-  user_uid — ссылка на пользователя
-  из person-service (межсервисная,
-  FK в БД нет).
+  Шардирование: HASH(wallet_uid).
+  Перевод между разными шардами —
+  распределённая XA-транзакция (2PC).
+end note
+
+note bottom of t
+  Шардирование: HASH(uid) — статус и обработка
+  Kafka-сообщения по transactionId попадают
+  в один шард; поиск по walletUid без ключа
+  шардирования — broadcast.
+  Уникальное ограничение для идемпотентности:
+  (user_uid, type, idempotency_key).
+end note
+
+note bottom of ob
+  Пишется в ОДНОЙ транзакции с операцией.
+  Публикуется OutboxPublisher: retry,
+  sent_at — после ack Kafka.
+  trace_context (traceparent) уходит
+  в Kafka-заголовок.
 end note
 @enduml

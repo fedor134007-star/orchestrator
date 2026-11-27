@@ -7,45 +7,54 @@ Person(client, "Клиент", "Пользователь платёжной си
 
 System_Boundary(platform, "Платёжная система") {
 
-  Container(individuals, "individuals-api", "Spring Boot", "Оркестратор: аутентификация и валидация пользователя, проксирование запросов в transaction-service по Feign")
+  Container(individuals, "individuals-api", "Spring Boot", "Оркестратор: аутентификация и валидация пользователя, проксирование в transaction-service по Feign")
 
-  Container(transaction, "transaction-service", "Spring Boot, Spring MVC + JPA + Kafka + ShardingSphere", "Кошельки и транзакции: init / confirm / status; асинхронная финализация deposit и withdrawal")
+  Container(transaction, "transaction-service", "Spring Boot, Spring MVC + JPA + Kafka + ShardingSphere", "Кошельки и транзакции: init / confirm / status; transactional outbox; идемпотентность")
 
-  ContainerDb(shards, "PostgreSQL (N шардов)", "PostgreSQL + ShardingSphere JDBC", "wallet_types, wallets, transactions")
+  ContainerDb(shards, "PostgreSQL (N шардов)", "PostgreSQL + ShardingSphere JDBC", "wallet_types (broadcast), wallets, transactions, outbox_events")
 
-  Container(kafka, "Kafka", "Apache Kafka", "DepositRequested / DepositCompleted, WithdrawalRequested / WithdrawalCompleted|Failed")
+  Container(kafka, "Kafka", "Apache Kafka", "deposit.requested / deposit.completed, withdrawal.requested / withdrawal.completed|failed")
 }
 
 System_Ext(keycloak, "Keycloak", "OIDC / Admin REST")
+System_Ext(paymentProvider, "Payment Provider (эмулятор)", "Внешний обработчик платежа: проводит операцию и возвращает результат с transactionId")
 
 System_Boundary(observability, "Наблюдаемость") {
   Container(prometheus, "Prometheus", "Prometheus", "Метрики с /actuator/prometheus")
-  Container(loki, "Loki", "Grafana Loki", "Логи (JSON)")
-  Container(tempo, "Tempo", "Grafana Tempo", "Трассы (OTLP)")
+  Container(loki, "Loki", "Grafana Loki", "Логи (JSON; transactionId в записях операции)")
+  Container(tempo, "Tempo", "Grafana Tempo", "Трассы (OTLP; traceparent в HTTP и Kafka-заголовках)")
   Container(grafana, "Grafana", "Grafana", "Дашборды: метрики, логи, трассы")
 }
 
 Rel(client, individuals, "HTTP/JSON, JWT", "HTTPS")
 Rel(individuals, keycloak, "Проверка токена и пользователя", "OIDC")
-Rel(individuals, transaction, "init / confirm / status / wallets", "Feign (REST)")
+Rel(individuals, transaction, "init / confirm / status / wallets; traceparent", "Feign (REST)")
 
-Rel(transaction, shards, "Чтение и запись", "ShardingSphere JDBC")
-Rel(transaction, kafka, "Produce: DepositRequested, WithdrawalRequested", "Kafka")
-Rel(kafka, transaction, "Consume: DepositCompleted, WithdrawalCompleted|Failed", "Kafka")
+Rel(transaction, shards, "Чтение/запись; outbox в той же транзакции", "ShardingSphere JDBC")
+
+Rel(transaction, kafka, "Outbox relay: DepositRequested, WithdrawalRequested", "Kafka")
+Rel(kafka, paymentProvider, "Consume: ...Requested", "Kafka")
+Rel(paymentProvider, kafka, "Produce: Completed / Failed + transactionId", "Kafka")
+Rel(kafka, transaction, "Consume: результат платежа", "Kafka")
 
 Rel(transaction, prometheus, "Метрики", "HTTP scrape")
 Rel(transaction, loki, "Логи", "stdout → Alloy → Loki")
 Rel(transaction, tempo, "Трассы", "OTLP")
-
 Rel(prometheus, grafana, "Метрики", "HTTP")
 Rel(loki, grafana, "Логи", "HTTP")
 Rel(tempo, grafana, "Трассы", "HTTP")
 
+note right of paymentProvider
+  Kafka сама не превращает запрос в Completed/Failed:
+  это делает внешний обработчик платежа (в учебной
+  версии — эмулятор). Он получает transactionId
+  в запросе и возвращает его в результате.
+end note
+
 note right of transaction
-  Ключевые принципы ТЗ:
-  • init не пишет в БД — только расчёт условий;
-  • PENDING создаётся только на confirm;
-  • финализация deposit/withdrawal — через Kafka;
-  • кошельки и транзакции живут в одном сервисе.
+  init не пишет в БД — только расчёт условий.
+  confirm: одна транзакция БД (операция + outbox).
+  Статус меняет только идемпотентный консьюмер.
+  transactionId связывает init → confirm → Kafka → результат.
 end note
 @enduml

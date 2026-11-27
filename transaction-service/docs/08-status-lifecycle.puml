@@ -1,31 +1,31 @@
 @startuml transaction-status-lifecycle
-title Жизненный цикл транзакции
+title Жизненный цикл транзакции (идемпотентные переходы)
 
 hide empty description
 
-[*] --> PENDING : confirm (deposit / withdrawal)\nсоздаётся и уходит событие в Kafka
-[*] --> COMPLETED : confirm (transfer)\nсинхронно, сразу
+[*] --> PENDING : confirm (deposit / withdrawal)\nоперация + outbox в одной транзакции
+[*] --> COMPLETED : confirm (transfer)\nсинхронно, XA между шардами
 
-PENDING --> COMPLETED : Kafka: DepositCompleted /\nWithdrawalCompleted
+PENDING --> COMPLETED : Kafka: DepositCompleted /\nWithdrawalCompleted\n(переход только из PENDING)
 PENDING --> FAILED : Kafka: WithdrawalFailed\n(+ возврат средств)
+
+COMPLETED --> COMPLETED : повторное сообщение\n(no-op, ack после commit)
+FAILED --> FAILED : повторное сообщение\n(no-op, ack после commit)
 
 COMPLETED --> [*]
 FAILED --> [*]
 
 note right of PENDING
-  Единственное состояние,
-  в котором транзакция ждёт
-  внешнего результата.
+  Обработка сообщения: SELECT ... FOR UPDATE
+  на строке операции. Если статус уже итоговый —
+  изменения не выполняются, сообщение подтверждается.
+  Два одновременных обработчика не смогут
+  дважды изменить баланс.
 end note
 
 note right of COMPLETED
-  deposit   — баланс зачислен;
-  transfer  — debit и credit выполнены;
-  withdrawal — списание окончательное.
-end note
-
-note right of FAILED
-  withdrawal — средства возвращены
-  на кошелёк, статус зафиксирован.
+  Повторный confirm с тем же Idempotency-Key
+  или повторное Kafka-сообщение возвращают
+  этот же результат без движения денег.
 end note
 @enduml

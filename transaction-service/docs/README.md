@@ -5,14 +5,14 @@ PlantUML-исходники архитектуры и сценариев **trans
 
 | Файл | Что показывает |
 |---|---|
-| [`01-c4-container.puml`](01-c4-container.puml) | C4-контейнеры: клиент, individuals-api, transaction-service, шарды PostgreSQL, Kafka, наблюдаемость |
-| [`02-c4-component.puml`](02-c4-component.puml) | Компоненты внутри transaction-service: HTTP-слой, сервисы, репозитории, Kafka producer/consumer |
-| [`03-block-flow.puml`](03-block-flow.puml) | Блок-схема взаимодействия: клиент → individuals-api → transaction-service → Kafka → БД |
-| [`04-sequence-deposit.puml`](04-sequence-deposit.puml) | Пополнение: init → confirm → асинхронная финализация |
-| [`05-sequence-withdrawal.puml`](05-sequence-withdrawal.puml) | Вывод: init → confirm → успех или возврат средств |
-| [`06-sequence-transfer.puml`](06-sequence-transfer.puml) | Перевод: синхронный debit + credit, без Kafka |
-| [`07-data-model.puml`](07-data-model.puml) | Модель данных: `wallet_types`, `wallets`, `transactions` |
-| [`08-status-lifecycle.puml`](08-status-lifecycle.puml) | Жизненный цикл статусов транзакции |
+| [`01-c4-container.puml`](01-c4-container.puml) | C4-контейнеры: клиент, individuals-api, transaction-service, шарды PostgreSQL, Kafka, Payment Provider, наблюдаемость |
+| [`02-c4-component.puml`](02-c4-component.puml) | Компоненты: HTTP-слой, сервисы, outbox, идемпотентность, Kafka publisher/consumer |
+| [`03-block-flow.puml`](03-block-flow.puml) | Блок-схема: клиент → individuals-api → transaction-service → Kafka → Payment Provider → Kafka |
+| [`04-sequence-deposit.puml`](04-sequence-deposit.puml) | Пополнение: init → confirm + outbox → Payment Provider → финализация |
+| [`05-sequence-withdrawal.puml`](05-sequence-withdrawal.puml) | Вывод: init → списание + outbox → результат (успех/возврат) |
+| [`06-sequence-transfer.puml`](06-sequence-transfer.puml) | Перевод: повторная проверка, идемпотентность, XA между шардами |
+| [`07-data-model.puml`](07-data-model.puml) | Модель данных: `wallet_types` (broadcast), `wallets`, `transactions`, `outbox_events` |
+| [`08-status-lifecycle.puml`](08-status-lifecycle.puml) | Статусы операции и идемпотентные переходы |
 
 ## Как отрендерить
 
@@ -23,18 +23,47 @@ PlantUML-исходники архитектуры и сценариев **trans
 Диаграммы `01` и `02` используют C4-PlantUML (`!includeurl`), поэтому при рендере
 нужен доступ в интернет. Остальные — обычный PlantUML, без внешних зависимостей.
 
-## Ключевые принципы, зафиксированные на диаграммах
+## Ключевые решения
 
-1. **`init` не пишет в БД.** Это чистый расчёт: комиссия, доступность, итоговая сумма.
-   Записи появляются только на `confirm`.
-2. **`confirm` — точка изменения состояния.** Для deposit/withdrawal создаётся
-   транзакция `PENDING` и публикуется событие в Kafka; для transfer всё синхронно.
-3. **Асинхронная финализация (deposit/withdrawal).** Консьюмер обрабатывает
-   `DepositCompleted` / `WithdrawalCompleted` / `WithdrawalFailed` и переводит
-   транзакцию в `COMPLETED` или `FAILED` (с возвратом средств при неудаче).
-4. **Перевод полностью синхронный.** Debit и credit выполняются в одной транзакции БД,
-   Kafka не участвует, итоговый статус — сразу `COMPLETED`.
-5. **Кошельки и транзакции — один сервис и одна схема.** `WalletService` на диаграммах —
-   внутренний компонент, а не отдельный микросервис.
-6. **Шардирование — Apache ShardingSphere JDBC.** Сервис работает с PostgreSQL
-   как с одним логическим источником; физически это N шардов.
+1. **`init` не пишет в БД.** Чистый расчёт: комиссия, доступность, итоговая сумма.
+   Записи появляются только на `confirm` (и там же сохраняется ключ идемпотентности).
+2. **`confirm` — атомарная точка изменения.** Одна транзакция БД: создание операции,
+   изменение баланса (для withdrawal/transfer) и запись исходящего события в `outbox_events`.
+   Ошибка на любом шаге откатывает всё, включая списание.
+3. **Transactional outbox вместо прямой отправки в Kafka.** Сообщение не публикуется
+   внутри бизнес-транзакции: событие пишется в БД вместе с операцией, а отдельный
+   `OutboxPublisher` отправляет его в Kafka, повторяет при ошибке и ставит `sent_at`
+   только после подтверждения. Это исключает две крайности: «деньги списаны — сообщение
+   потеряно» и «сообщение отправлено — транзакция откатилась».
+4. **Идемпотентность `confirm`.** Клиент передаёт `Idempotency-Key`; в БД уникальное
+   ограничение `(user_uid, type, idempotency_key)`. Повтор с тем же ключом возвращает
+   исходный `transactionId` и результат без нового движения денег. Одновременные повторы
+   разрешает уникальный индекс: вставку выполняет только один запрос.
+5. **Идемпотентная обработка Kafka.** Консьюмер открывает транзакцию БД, берёт строку
+   операции `SELECT … FOR UPDATE`, проверяет `PENDING` и тип, меняет баланс и статус
+   в одной транзакции и подтверждает сообщение **только после commit**. Повтор или
+   второй одновременный обработчик видят итоговый статус и ничего не меняют.
+6. **Повторная проверка условий на `confirm`.** `confirm` может прийти без `init`,
+   а состояние кошельков за это время меняется, поэтому условия проверяются заново:
+   статус кошелька, владелец, сумма, совместимость валют, достаточность средств с комиссией.
+   Списание — условный `UPDATE … WHERE balance >= … AND status = 'ACTIVE'` с проверкой
+   числа обновлённых строк, поэтому остаток не уходит в минус при гонке.
+7. **Внешний обработчик платежа.** `Payment Provider` (в учебной версии — эмулятор)
+   получает `…Requested`, проводит платёж и публикует `Completed`/`Failed` с тем же
+   `transactionId`. Kafka сама статус не меняет — это делает обработчик.
+8. **Трассировка одной операции.** `transactionId` — сквозной идентификатор: попадает
+   в MDC и все записи журнала операции, а `traceparent` передаётся в HTTP-заголовках
+   и в заголовках Kafka-сообщений (в outbox-строке хранится `trace_context`).
+   В Grafana/Tempo цепочка `init → confirm → outbox → payment provider → финализация`
+   находится по `transactionId`.
+9. **Шардирование (Apache ShardingSphere JDBC).**
+   * `wallet_types` — broadcast (копия на каждом шарде);
+   * `wallets` — `HASH(wallet_uid)`;
+   * `transactions` — `HASH(uid)`: статус и обработка Kafka-сообщения по `transactionId`
+     попадают в один шард (поиск по `walletUid` без ключа шардирования — broadcast);
+   * перевод между шардами — распределённая XA-транзакция (2PC) через XA-менеджер
+     ShardingSphere: списание, зачисление и запись операции фиксируются вместе
+     или откатываются целиком; сбой между `PREPARE` и `COMMIT` разрешается
+     восстановлением XA на участниках.
+10. **Кошельки и транзакции — один сервис.** `WalletService` на диаграммах — внутренний
+    компонент, а не отдельный микросервис.
