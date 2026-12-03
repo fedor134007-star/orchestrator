@@ -1,7 +1,7 @@
 @startuml platform-sequence-person-update
 title person-service: PATCH пользователя (+ аудит Envers)
 
-actor "Клиент" as Client
+actor "Клиент / Postman" as Client
 participant "person-service" as PS
 database "PostgreSQL (person)" as DB
 
@@ -20,4 +20,9 @@ PS -> DB : проверка email, если он меняется (lower)
 PS -> DB : UPDATE addresses / users / individuals
 PS -> DB : Envers: revinfo + *_aud (revtype=1, *_mod = true для изменённых полей)
 PS --> Client : 200 UserResponse
+
+note over Client, PS
+  PATCH не проксируется через individuals-api:
+  это собственный эндпоинт person-service.
+end note
 @enduml

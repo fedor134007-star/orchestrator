@@ -1,7 +1,7 @@
 @startuml platform-sequence-person-delete
 title person-service: удаление soft / hard (+ аудит Envers)
 
-actor "Клиент" as Client
+actor "Клиент / Postman" as Client
 participant "person-service" as PS
 database "PostgreSQL (person)" as DB
 
@@ -29,4 +29,9 @@ else mode = hard
 end
 
 PS --> Client : 204 No Content
+
+note over Client, PS
+  DELETE не проксируется через individuals-api. Исключение —
+  soft-удаление при компенсации регистрации (см. 01-registration).
+end note
 @enduml
