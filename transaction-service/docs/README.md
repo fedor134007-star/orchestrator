@@ -8,11 +8,13 @@ PlantUML-исходники архитектуры и сценариев **trans
 | [`01-c4-container.puml`](01-c4-container.puml) | C4-контейнеры: клиент, individuals-api, transaction-service, шарды PostgreSQL, Kafka, Payment Provider, наблюдаемость |
 | [`02-c4-component.puml`](02-c4-component.puml) | Компоненты: HTTP-слой, сервисы, outbox, идемпотентность, Kafka publisher/consumer |
 | [`03-block-flow.puml`](03-block-flow.puml) | Блок-схема: клиент → individuals-api → transaction-service → Kafka → Payment Provider → Kafka |
-| [`04-sequence-deposit.puml`](04-sequence-deposit.puml) | Пополнение: init → confirm + outbox → Payment Provider → финализация |
-| [`05-sequence-withdrawal.puml`](05-sequence-withdrawal.puml) | Вывод: init → списание + outbox → результат (успех/возврат) |
-| [`06-sequence-transfer.puml`](06-sequence-transfer.puml) | Перевод: повторная проверка, идемпотентность, XA между шардами |
 | [`07-data-model.puml`](07-data-model.puml) | Модель данных: `wallet_types` (broadcast), `wallets`, `transactions`, `outbox_events` |
 | [`08-status-lifecycle.puml`](08-status-lifecycle.puml) | Статусы операции и идемпотентные переходы |
+
+Sequence-диаграммы сценариев (пополнение, вывод, перевод) перенесены в общую
+документацию платформы: [`../../docs/sequences/`](../../docs/sequences/).
+
+Общая container-диаграмма всех микросервисов — [`../../docs/c4-container.puml`](../../docs/c4-container.puml).
 
 ## Как отрендерить
 

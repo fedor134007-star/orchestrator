@@ -1,0 +1,17 @@
+@startuml platform-sequence-login
+title Вход: individuals-api → Keycloak
+
+actor "Клиент" as Client
+participant "individuals-api" as Ind
+participant "Keycloak" as KC
+
+Client -> Ind : POST /api/v1/auth/login (email, password)
+Ind -> KC : token request (password grant)
+alt неверные учётные данные
+  KC --> Ind : 401 Unauthorized
+  Ind --> Client : 401
+else успех
+  KC --> Ind : access / refresh tokens
+  Ind --> Client : 200 TokenResponse
+end
+@enduml

@@ -1,0 +1,32 @@
+@startuml platform-sequence-person-delete
+title person-service: удаление soft / hard (+ аудит Envers)
+
+actor "Клиент" as Client
+participant "person-service" as PS
+database "PostgreSQL (person)" as DB
+
+Client -> PS : DELETE /api/v1/users/{id}?mode=soft|hard
+alt mode не из {soft, hard}
+  PS --> Client : 400 (ошибка валидации, данные не меняются)
+end
+
+PS -> DB : SELECT агрегат (addresses, users, individuals)
+alt не найден
+  PS --> Client : 404 Not Found
+end
+
+alt mode = soft
+  PS -> DB : UPDATE users SET deleted_at = now()
+  PS -> DB : Envers: revinfo + users_aud (revtype=1, deleted_at_mod=true)
+  note over DB
+    Строка остаётся; чтения скрывают её
+    через @SQLRestriction("deleted_at IS NULL").
+    Email освобождается (частичный уникальный индекс).
+  end note
+else mode = hard
+  PS -> DB : DELETE individuals → users → addresses
+  PS -> DB : Envers: revinfo + *_aud (revtype=2, снимок данных)
+end
+
+PS --> Client : 204 No Content
+@enduml

@@ -1,0 +1,21 @@
+@startuml platform-sequence-current-user
+title Профиль текущего пользователя: individuals-api → Keycloak → person-service
+
+actor "Клиент" as Client
+participant "individuals-api" as Ind
+participant "Keycloak" as KC
+participant "person-service" as PS
+
+Client -> Ind : GET /api/v1/auth/me (Bearer JWT)
+Ind -> Ind : валидация JWT
+Ind -> KC : профиль пользователя (Admin REST)
+KC --> Ind : email, имя, статус, keycloakUserId
+
+Ind -> PS : getPersonByEmail (email)
+alt найден
+  PS --> Ind : userUid
+  Ind --> Client : 200 CurrentUserResponse (с userUid)
+else не найден
+  Ind --> Client : 200 CurrentUserResponse (данные Keycloak без userUid)
+end
+@enduml

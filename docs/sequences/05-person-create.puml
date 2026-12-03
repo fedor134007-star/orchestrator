@@ -1,0 +1,24 @@
+@startuml platform-sequence-person-create
+title person-service: создание агрегата пользователя (+ аудит Envers)
+
+actor "Клиент" as Client
+participant "person-service" as PS
+database "PostgreSQL (person)" as DB
+
+Client -> PS : POST /api/v1/users
+PS -> PS : UsersApiController → UsersApiDelegateImpl.createUser
+PS -> PS : PersonServiceImpl.createUser (@Transactional)
+PS -> PS : RequestValidator: валидация, trim email
+
+PS -> DB : SELECT EXISTS (users WHERE lower(email) = ?)
+alt email уже занят
+  PS --> Client : 409 Conflict (RFC 9457)
+end
+
+PS -> DB : SELECT countries (alpha-3), если передан адрес
+PS -> DB : INSERT addresses → users → individuals (одна транзакция)
+PS -> DB : Envers: revinfo + addresses_aud / users_aud / individuals_aud (revtype=0)
+PS -> PS : PersonDtoMapper.toResponse
+
+PS --> Client : 201 Created + Location
+@enduml
