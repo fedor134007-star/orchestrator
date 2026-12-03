@@ -1,0 +1,54 @@
+@startuml transaction-block-flow
+skinparam ArrowColor #555555
+skinparam Shadowing false
+skinparam RectangleBorderColor #888888
+
+title Блок-схема взаимодействия: клиент → individuals-api → transaction-service → Kafka → Payment Provider → Kafka
+
+rectangle "Клиент\n(пользователь)" as client #E3F2FD
+
+rectangle "individuals-api\n(оркестратор)" as ind #FFF3E0 {
+  rectangle "Валидация\nпользователя" as auth
+  rectangle "Проксирование\n(Feign)" as proxy
+}
+
+rectangle "transaction-service" as ts #FFF3E0 {
+  rectangle "init\nрасчёт условий,\nБЕЗ записи в БД" as init
+  rectangle "confirm\nодна транзакция:\nоперация + outbox" as confirm
+  rectangle "transfer\nсинхронно:\nXA debit + credit" as transfer
+  rectangle "OutboxPublisher\nотправка и ретраи" as publisher
+  rectangle "Kafka consumer\nидемпотентная\nфинализация" as consumer
+}
+
+rectangle "Payment Provider\n(эмулятор)" as provider #E8EAF6
+database "PostgreSQL\n(N шардов)" as db #E8F5E9
+queue "Kafka" as kafka #E8F5E9
+
+client --> auth : /transactions/*\n/wallets/*
+auth --> proxy
+proxy --> init : POST .../init
+proxy --> confirm : POST .../confirm
+proxy --> transfer : POST .../transfer/confirm
+
+init --> db : только чтение
+confirm --> db : INSERT операция + outbox\n(одна транзакция)
+transfer --> db : XA: debit + credit\n+ операция
+
+publisher --> db : выбрать outbox
+publisher --> kafka : ...Requested\n(+ traceparent)
+publisher --> db : sent_at после ack
+
+kafka --> provider : ...Requested
+provider --> kafka : Completed / Failed\n(+ transactionId)
+kafka --> consumer : результат платежа
+consumer --> db : блокировка, статус + баланс\n(одна транзакция)
+consumer --> kafka : ack после commit
+
+note bottom of confirm
+  Outbox пишется в той же
+  транзакции, что и доменные
+  изменения: нет ситуации
+  «деньги списаны, а сообщение
+  потеряно».
+end note
+@enduml

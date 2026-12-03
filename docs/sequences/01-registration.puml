@@ -1,0 +1,43 @@
+@startuml platform-sequence-registration
+title Регистрация: individuals-api → person-service → Keycloak (с компенсацией)
+
+actor "Клиент" as Client
+participant "individuals-api" as Ind
+participant "person-service" as PS
+database "person DB" as PDB
+participant "Keycloak" as KC
+
+Client -> Ind : POST /api/v1/auth/registration
+Ind -> Ind : проверка password == confirmPassword
+alt пароли не совпадают
+  Ind --> Client : 400 PasswordMismatch
+end
+
+Ind -> PS : createUser (HTTP Service Client)
+PS -> PDB : INSERT address → user → individual
+PS -> PDB : Envers: revinfo + addresses_aud / users_aud / individuals_aud (revtype=0)
+PS --> Ind : 201 Created (userUid)
+
+Ind -> KC : регистрация пользователя (Admin REST)
+alt Keycloak недоступен / ошибка
+  Ind -> PS : DELETE /api/v1/users/{userUid}?mode=soft (компенсация)
+  PS -> PDB : UPDATE users SET deleted_at (Envers revtype=1, deleted_at_mod=true)
+  Ind --> Client : ошибка регистрации
+else Keycloak OK
+  KC --> Ind : keycloakUserId
+  Ind -> KC : login (выдача токенов)
+  alt логин не удался
+    Ind --> Client : ошибка (доменный пользователь НЕ удаляется)
+  else успех
+    KC --> Ind : access / refresh tokens
+    Ind --> Client : 200 TokenResponse (userUid, keycloakUserId)
+  end
+end
+
+note over Ind, PS
+  Компенсация относится только к сбою регистрации
+  в Keycloak. Сбой выдачи токена после успешной
+  регистрации пользователя не удаляет:
+  он сможет войти повторно.
+end note
+@enduml

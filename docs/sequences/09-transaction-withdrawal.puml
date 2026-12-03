@@ -1,0 +1,80 @@
+@startuml transaction-sequence-withdrawal
+title Вывод (withdrawal): init → confirm (списание + outbox в одной транзакции) → Payment Provider → идемпотентный результат
+
+actor "Клиент" as Client
+participant "individuals-api" as Ind
+participant "transaction-service" as TS
+database "PostgreSQL (shards)" as DB
+participant "OutboxPublisher" as OP
+queue "Kafka" as K
+participant "Payment Provider\n(эмулятор)" as PP
+participant "Kafka consumer\n(transaction-service)" as Cons
+
+== init: только расчёт, без записи в БД ==
+Client -> Ind : POST /transactions/withdrawal/init
+Ind -> Ind : валидация пользователя
+Ind -> TS : Feign: init withdrawal (traceparent)
+TS -> DB : чтение кошелька и баланса (read-only)
+TS --> Ind : условия: комиссия, доступность, итоговая сумма
+Ind --> Client : 200 Условия вывода
+
+== confirm: списание + операция + outbox в ОДНОЙ транзакции ==
+Client -> Ind : POST /transactions/withdrawal/confirm + Idempotency-Key
+Ind -> Ind : валидация пользователя
+Ind -> TS : Feign: confirm withdrawal
+TS -> TS : повторная проверка условий
+
+TS -> DB : BEGIN
+TS -> DB : UPDATE wallets\n  SET balance = balance - (amount + fee)\n  WHERE wallet_uid = ? AND status = 'ACTIVE'\n    AND balance >= (amount + fee)
+alt 0 обновлённых строк
+  TS -> DB : ROLLBACK
+  TS --> Ind : 409 (недостаточно средств / кошелёк не активен)
+else списание выполнено
+  TS -> DB : INSERT transaction (PENDING, idempotency_key)
+  TS -> DB : INSERT outbox_events (WithdrawalRequested, traceparent)
+  TS -> DB : COMMIT
+end
+TS -> TS : transactionId → MDC
+TS --> Ind : 200 status=PENDING, transactionId
+Ind --> Client : 200 status=PENDING, transactionId
+
+note over TS, DB
+  Списание, операция и исходящее событие —
+  одна транзакция БД. Ошибка на любом шаге
+  откатывает всё, включая списание.
+end note
+
+== OutboxPublisher: доставка с ретраями ==
+OP -> DB : SELECT outbox_events WHERE sent_at IS NULL
+OP -> K : produce WithdrawalRequested (+ traceparent)
+K --> OP : ack
+OP -> DB : UPDATE outbox_events SET sent_at = now()
+
+== Payment Provider: внешняя обработка ==
+K -> PP : WithdrawalRequested (transactionId)
+PP -> PP : провести выплату
+PP -> K : WithdrawalCompleted | WithdrawalFailed
+
+== finalize: одна транзакция, защита от повторов ==
+K -> Cons : результат платежа (traceparent)
+Cons -> DB : BEGIN
+Cons -> DB : SELECT transaction FOR UPDATE
+alt status != PENDING
+  Cons -> DB : ROLLBACK
+  Cons -> K : ack (повтор — no-op, деньги не двигаются)
+else WithdrawalCompleted
+  Cons -> DB : UPDATE transaction SET status = COMPLETED
+  Cons -> DB : COMMIT
+  Cons -> K : ack после commit
+else WithdrawalFailed
+  Cons -> DB : UPDATE wallets SET balance = balance + (amount + fee)\nWHERE wallet_uid = ?
+  Cons -> DB : UPDATE transaction SET status = FAILED, failure_reason = ?
+  Cons -> DB : COMMIT
+  Cons -> K : ack после commit
+end
+
+Client -> Ind : GET /transactions/{id}/status
+Ind -> TS : Feign: статус
+TS --> Ind : COMPLETED или FAILED
+Ind --> Client : 200 статус и детали
+@enduml

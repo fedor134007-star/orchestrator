@@ -1,0 +1,63 @@
+@startuml transaction-c4-component
+!includeurl https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Component.puml
+
+title transaction-service — компоненты
+
+Container_Boundary(api, "HTTP-слой (генерируется из OpenAPI)") {
+  Component(walletApi, "WalletApi / WalletController", "Spring MVC", "POST /wallets, GET /wallets/{uid}, GET /wallets/user/{uid}")
+  Component(transactionApi, "TransactionApi / TransactionController", "Spring MVC", "POST /transactions/{type}/init, /confirm, GET /transactions/{id}/status, GET /transactions")
+  Component(dto, "DTO", "Java (openapi-generator)", "CreateWalletRequest, WalletResponse, Init/Confirm/Status DTO, ErrorResponse")
+}
+
+Container_Boundary(app, "Прикладной слой") {
+  Component(walletService, "WalletService", "Spring @Service", "Кошельки; условное списание/зачисление с проверкой остатка и статуса")
+  Component(transactionService, "TransactionService", "Spring @Service", "init / confirm / status; выбор сценария по типу")
+  Component(conditions, "ConditionsCalculator", "Spring @Component", "Комиссия, валюта, достаточность средств; повторная проверка на confirm")
+  Component(idempotency, "IdempotencyService", "Spring @Component", "Ключ идемпотентности: повтор confirm возвращает исходную операцию без движения денег")
+  Component(statusTransition, "StatusTransition", "Spring @Component", "PENDING → COMPLETED/FAILED под блокировкой строки; защита от повторной обработки")
+  Component(outboxService, "OutboxService", "Spring @Component", "Пишет исходящее событие в той же транзакции, что и доменные изменения")
+  Component(trace, "TraceContext", "Micrometer + MDC", "transactionId в логи; traceparent в HTTP и Kafka-заголовки")
+}
+
+Container_Boundary(persist, "Персистентность") {
+  Component(walletRepo, "WalletRepository", "Spring Data JPA", "wallet_types (read), wallets")
+  Component(transactionRepo, "TransactionRepository", "Spring Data JPA", "transactions")
+  Component(outboxRepo, "OutboxRepository", "Spring Data JPA", "outbox_events (payload + traceparent)")
+}
+
+Container_Boundary(messaging, "Обмен с Kafka") {
+  Component(outboxPublisher, "OutboxPublisher", "Spring @Scheduled", "Публикует неотправленные outbox-события, ретраит, ставит sent_at после ack Kafka")
+  Component(kafkaConsumer, "KafkaConsumer", "Spring for Apache Kafka", "Идемпотентная финализация: одна транзакция БД, подтверждение после commit")
+}
+
+ContainerDb(shards, "PostgreSQL shards", "ShardingSphere JDBC", "wallet_types (broadcast), wallets, transactions, outbox_events")
+System_Ext(paymentProvider, "Payment Provider (эмулятор)", "Внешний обработчик платежа (Kafka)")
+
+Rel(walletApi, walletService, "вызывает")
+Rel(transactionApi, transactionService, "вызывает")
+Rel(transactionApi, conditions, "init: расчёт условий")
+Rel(transactionService, conditions, "confirm: повторная проверка условий")
+Rel(transactionService, idempotency, "проверка/создание ключа")
+Rel(transactionService, walletService, "проверка и изменение баланса")
+Rel(transactionService, transactionRepo, "создание и чтение операции")
+Rel(transactionService, outboxService, "регистрация исходящего события")
+Rel(transactionService, trace, "transactionId в MDC, traceparent")
+
+Rel(walletService, walletRepo, "JPA")
+Rel(outboxService, outboxRepo, "JPA (та же транзакция)")
+
+Rel(outboxPublisher, outboxRepo, "выбирает неотправленные")
+Rel(outboxPublisher, paymentProvider, "публикует ...Requested (через Kafka)")
+Rel(outboxPublisher, trace, "traceparent из outbox-строки")
+Rel(outboxPublisher, outboxRepo, "ставит sent_at после ack")
+
+Rel(paymentProvider, kafkaConsumer, "публикует Completed / Failed с transactionId")
+Rel(kafkaConsumer, transactionRepo, "блокировка и смена статуса")
+Rel(kafkaConsumer, walletService, "зачисление / возврат")
+Rel(kafkaConsumer, statusTransition, "переход PENDING → итоговый")
+Rel(kafkaConsumer, trace, "продолжает трассу по traceparent из заголовка")
+
+Rel(walletRepo, shards, "JDBC")
+Rel(transactionRepo, shards, "JDBC")
+Rel(outboxRepo, shards, "JDBC")
+@enduml

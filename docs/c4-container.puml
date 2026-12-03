@@ -1,0 +1,74 @@
+@startuml platform-c4-container
+!includeurl https://raw.githubusercontent.com/plantuml-stdlib/C4-PlantUML/master/C4_Container.puml
+
+title Платёжная платформа — контейнерная диаграмма (C4)
+
+Person(client, "Клиент", "Пользователь платформы")
+
+System_Boundary(platform, "Платёжная платформа (монорепозиторий)") {
+
+  Container(individuals, "individuals-api", "Spring Boot, WebFlux", "Оркестратор: регистрация и вход (Keycloak), валидация пользователя, проксирование в person-service и transaction-service")
+
+  Container(person, "person-service", "Spring Boot, Spring MVC + JPA", "Агрегат пользователя (users + addresses + individuals), аудит Envers, софт/хард-удаление")
+
+  Container(transaction, "transaction-service", "Spring Boot, Spring MVC + JPA + Kafka + ShardingSphere", "Кошельки и транзакции: init / confirm / status, outbox, идемпотентность")
+
+  ContainerDb(personDb, "person DB", "PostgreSQL", "схема person: users, addresses, individuals, countries, revinfo, *_aud")
+
+  ContainerDb(txShards, "transaction DB (N шардов)", "PostgreSQL + ShardingSphere JDBC", "wallet_types (broadcast), wallets, transactions, outbox_events")
+
+  Container(kafka, "Kafka", "Apache Kafka", "deposit/withdrawal requested, completed, failed")
+
+  Container(nexus, "Nexus", "Sonatype Nexus", "Публикация person-service-client, прокси Maven Central")
+}
+
+System_Ext(keycloak, "Keycloak", "OIDC / Admin REST")
+System_Ext(paymentProvider, "Payment Provider (эмулятор)", "Внешний обработчик платежа")
+
+System_Boundary(observability, "Наблюдаемость") {
+  Container(alloy, "Alloy", "Grafana Alloy", "OTLP-трейсы и docker-логи → Loki/Tempo")
+  Container(prometheus, "Prometheus", "Prometheus", "Метрики /actuator/prometheus")
+  Container(loki, "Loki", "Grafana Loki", "Логи (JSON)")
+  Container(tempo, "Tempo", "Grafana Tempo", "Трассы")
+  Container(grafana, "Grafana", "Grafana", "Дашборды: метрики, логи, трассы")
+}
+
+Rel(client, individuals, "HTTP/JSON, JWT", "HTTPS")
+Rel(individuals, keycloak, "Регистрация, токены, профиль", "OIDC / Admin REST")
+Rel(individuals, person, "create / get / patch / delete, софт-удаление при компенсации", "HTTP (person-service-client)")
+Rel(individuals, transaction, "init / confirm / status / wallets", "Feign")
+
+Rel(person, personDb, "Чтение/запись + аудит", "JDBC (HikariCP)")
+Rel(transaction, txShards, "Чтение/запись + outbox", "ShardingSphere JDBC")
+
+Rel(transaction, kafka, "Outbox relay: ...Requested", "Kafka")
+Rel(kafka, paymentProvider, "Consume: ...Requested", "Kafka")
+Rel(paymentProvider, kafka, "Produce: Completed / Failed + transactionId", "Kafka")
+Rel(kafka, transaction, "Consume: результат платежа", "Kafka")
+
+Rel(person, nexus, "Публикация клиента", "Maven")
+Rel(individuals, nexus, "Загрузка person-service-client", "Maven")
+
+Rel(person, alloy, "Трейсы и логи", "OTLP / stdout")
+Rel(transaction, alloy, "Трейсы и логи", "OTLP / stdout")
+Rel(individuals, alloy, "Трейсы и логи", "OTLP / stdout")
+Rel(alloy, tempo, "Трейсы", "OTLP")
+Rel(alloy, loki, "Логи", "Loki")
+
+Rel(prometheus, person, "Скрейп метрик", "HTTP")
+Rel(prometheus, transaction, "Скрейп метрик", "HTTP")
+Rel(prometheus, individuals, "Скрейп метрик", "HTTP")
+Rel(prometheus, grafana, "Метрики", "HTTP")
+Rel(loki, grafana, "Логи", "HTTP")
+Rel(tempo, grafana, "Трассы", "HTTP")
+
+note right of transaction
+  Модуль 3 (в разработке): бизнес-логика
+  кошельков и транзакций.
+end note
+
+note right of person
+  Модуль 2: MVC + JPA, Hibernate Envers,
+  soft/hard delete, Flyway.
+end note
+@enduml

@@ -1,0 +1,30 @@
+@startuml platform-sequence-person-create
+title person-service: создание агрегата пользователя (+ аудит Envers)
+
+actor "individuals-api\n(в auth-флоу)" as Caller
+participant "person-service" as PS
+database "PostgreSQL (person)" as DB
+
+Caller -> PS : POST /api/v1/users
+PS -> PS : UsersApiController → UsersApiDelegateImpl.createUser
+PS -> PS : PersonServiceImpl.createUser (@Transactional)
+PS -> PS : RequestValidator: валидация, trim email
+
+PS -> DB : SELECT EXISTS (users WHERE lower(email) = ?)
+alt email уже занят
+  PS --> Caller : 409 Conflict (RFC 9457)
+end
+
+PS -> DB : SELECT countries (alpha-3), если передан адрес
+PS -> DB : INSERT addresses → users → individuals (одна транзакция)
+PS -> DB : Envers: revinfo + addresses_aud / users_aud / individuals_aud (revtype=0)
+PS -> PS : PersonDtoMapper.toResponse
+
+PS --> Caller : 201 Created + Location
+
+note over Caller, PS
+  В auth-флоу создание клиента идёт через individuals-api (регистрация).
+  person-service — самостоятельный сервис: тот же POST /api/v1/users
+  доступен и напрямую (Postman, интеграционные тесты, другие клиенты).
+end note
+@enduml

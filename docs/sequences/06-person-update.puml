@@ -1,0 +1,28 @@
+@startuml platform-sequence-person-update
+title person-service: PATCH пользователя (+ аудит Envers)
+
+actor "Клиент / Postman" as Client
+participant "person-service" as PS
+database "PostgreSQL (person)" as DB
+
+Client -> PS : PATCH /api/v1/users/{id}
+PS -> DB : SELECT users + addresses + individuals + countries
+alt не найден
+  PS --> Client : 404 Not Found
+end
+
+PS -> PS : UserAggregateAssembler.forUpdate (копии, diff)
+alt изменений нет
+  PS --> Client : 200 (без записи и без ревизии)
+end
+
+PS -> DB : проверка email, если он меняется (lower)
+PS -> DB : UPDATE addresses / users / individuals
+PS -> DB : Envers: revinfo + *_aud (revtype=1, *_mod = true для изменённых полей)
+PS --> Client : 200 UserResponse
+
+note over Client, PS
+  PATCH не проксируется через individuals-api:
+  это собственный эндпоинт person-service.
+end note
+@enduml

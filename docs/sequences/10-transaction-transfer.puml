@@ -1,0 +1,59 @@
+@startuml transaction-sequence-transfer
+title Перевод (transfer): синхронно, идемпотентно, с проверкой условий и XA между шардами
+
+actor "Клиент" as Client
+participant "individuals-api" as Ind
+participant "transaction-service" as TS
+database "PostgreSQL shard A\n(кошелёк-источник)" as DB_A
+database "PostgreSQL shard B\n(кошелёк-получатель)" as DB_B
+database "PostgreSQL shard C\n(transactions)" as DB_C
+
+== init: только расчёт, без записи в БД ==
+Client -> Ind : POST /transactions/transfer/init
+Ind -> Ind : валидация пользователя
+Ind -> TS : Feign: init transfer (traceparent)
+TS -> DB_A : чтение кошелька-источника (read-only)
+TS -> DB_B : чтение кошелька-получателя (read-only)
+TS --> Ind : условия: комиссия, доступность, итоговая сумма
+Ind --> Client : 200 Условия перевода
+
+== confirm: повторная проверка + XA (2PC) ==
+Client -> Ind : POST /transactions/transfer/confirm + Idempotency-Key
+Ind -> Ind : валидация пользователя
+Ind -> TS : Feign: confirm transfer
+TS -> TS : проверка заново: оба кошелька ACTIVE, владелец,\nсумма > 0, совместимость валют, balance >= amount + fee
+
+TS -> DB_A : XA BEGIN
+TS -> DB_A : UPDATE wallets\n  SET balance = balance - (amount + fee)\n  WHERE wallet_uid = ? AND status = 'ACTIVE'\n    AND balance >= (amount + fee)
+alt 0 обновлённых строк (источник)
+  TS -> DB_A : XA ROLLBACK
+  TS --> Ind : 409/400, баланс не изменён
+end
+
+TS -> DB_B : UPDATE wallets\n  SET balance = balance + amount\n  WHERE wallet_uid = ? AND status = 'ACTIVE'
+TS -> DB_C : INSERT transaction (COMPLETED, idempotency_key)
+TS -> DB_A : XA PREPARE
+TS -> DB_B : XA PREPARE
+TS -> DB_C : XA PREPARE
+TS -> DB_A : XA COMMIT
+TS -> DB_B : XA COMMIT
+TS -> DB_C : XA COMMIT
+TS --> Ind : 200 status=COMPLETED, transactionId
+Ind --> Client : 200 COMPLETED, transactionId
+
+note over TS, DB_A
+  Перевод между шардами — распределённая транзакция
+  (XA/2PC через ShardingSphere XA-менеджер).
+  Списание, зачисление и запись операции
+  фиксируются вместе или откатываются целиком.
+  Сбой между PREPARE и COMMIT разрешается
+  восстановлением XA на участниках.
+end note
+
+note over Client, TS
+  Повтор confirm с тем же Idempotency-Key
+  возвращает исходный transactionId и COMPLETED
+  без повторного списания и зачисления
+  (уникальное ограничение в БД).
+end note
+@enduml

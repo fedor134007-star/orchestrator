@@ -1,0 +1,17 @@
+@startuml platform-sequence-refresh-token
+title Обновление токена: individuals-api → Keycloak
+
+actor "Клиент" as Client
+participant "individuals-api" as Ind
+participant "Keycloak" as KC
+
+Client -> Ind : POST /api/v1/auth/refresh-token (refreshToken)
+Ind -> KC : refresh grant
+alt refreshToken недействителен
+  KC --> Ind : 401
+  Ind --> Client : 401
+else успех
+  KC --> Ind : новый access / refresh
+  Ind --> Client : 200 TokenResponse
+end
+@enduml
