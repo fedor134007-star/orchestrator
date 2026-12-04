@@ -1,0 +1,321 @@
+openapi: 3.0.0
+info:
+  title: Transaction Service API
+  version: 1.1.1
+  description: Кошельки и транзакции (deposit / withdrawal / transfer) платёжной платформы.
+servers:
+  - url: http://localhost:8082/api/v1
+
+paths:
+  # ---------------------------------------------------------------- Wallets
+  /wallets:
+    post:
+      tags: [wallets]
+      operationId: createWallet
+      summary: Создание кошелька пользователя
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWalletRequest'
+      responses:
+        '201':
+          description: Кошелёк успешно создан
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletResponse'
+        '400':
+          description: Ошибка валидации
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /wallets/{walletUid}:
+    get:
+      tags: [wallets]
+      operationId: getWallet
+      summary: Получение информации о кошельке
+      parameters:
+        - name: walletUid
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Данные кошелька
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletResponse'
+        '404':
+          description: Кошелёк не найден
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /wallets/user/{userUid}:
+    get:
+      tags: [wallets]
+      operationId: getUserWallets
+      summary: Получение всех кошельков пользователя
+      parameters:
+        - name: userUid
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Список кошельков пользователя
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WalletResponse'
+
+  # ------------------------------------------------------------ Transactions
+  /transactions/{type}/init:
+    post:
+      tags: [transactions]
+      operationId: initTransaction
+      summary: Инициализация транзакции (без создания записи в БД)
+      parameters:
+        - name: type
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [deposit, withdrawal, transfer]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionInitRequest'
+      responses:
+        '200':
+          description: Условия транзакции
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionInitResponse'
+        '400':
+          description: Ошибка валидации
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /transactions/{type}/confirm:
+    post:
+      tags: [transactions]
+      operationId: confirmTransaction
+      summary: Подтверждение и запуск транзакции
+      parameters:
+        - name: type
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [deposit, withdrawal, transfer]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TransactionConfirmRequest'
+      responses:
+        '200':
+          description: Транзакция подтверждена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionConfirmResponse'
+        '400':
+          description: Ошибка подтверждения
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Недостаточно средств или операция уже завершена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /transactions/{transactionId}/status:
+    get:
+      tags: [transactions]
+      operationId: getTransactionStatus
+      summary: Получение статуса транзакции
+      parameters:
+        - name: transactionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Статус и детали транзакции
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionStatusResponse'
+        '404':
+          description: Транзакция не найдена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /transactions:
+    get:
+      tags: [transactions]
+      operationId: searchTransactions
+      summary: Поиск транзакций по фильтрам с пагинацией
+      parameters:
+        - in: query
+          name: userUid
+          schema:
+            type: string
+        - in: query
+          name: walletUid
+          schema:
+            type: string
+        - in: query
+          name: type
+          schema:
+            type: string
+            enum: [DEPOSIT, WITHDRAWAL, TRANSFER]
+        - in: query
+          name: status
+          schema:
+            type: string
+        - in: query
+          name: dateFrom
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: dateTo
+          schema:
+            type: string
+            format: date-time
+        - in: query
+          name: page
+          schema:
+            type: integer
+            default: 0
+        - in: query
+          name: size
+          schema:
+            type: integer
+            default: 20
+      responses:
+        '200':
+          description: Список транзакций
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TransactionStatusResponse'
+
+components:
+  schemas:
+
+    ErrorResponse:
+      type: object
+      properties:
+        type: { type: string }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        errors:
+          type: object
+          additionalProperties: { type: string }
+
+    CreateWalletRequest:
+      type: object
+      required: [walletTypeUid, userUid]
+      properties:
+        walletTypeUid: { type: string, format: uuid }
+        userUid: { type: string, format: uuid }
+        name: { type: string, maxLength: 32 }
+
+    WalletResponse:
+      type: object
+      properties:
+        uid: { type: string, format: uuid }
+        createdAt: { type: string, format: date-time }
+        modifiedAt: { type: string, format: date-time }
+        name: { type: string }
+        walletTypeUid: { type: string, format: uuid }
+        userUid: { type: string, format: uuid }
+        status: { type: string }
+        balance: { type: number }
+
+    TransactionInitRequest:
+      type: object
+      required: [walletUid, amount]
+      properties:
+        walletUid: { type: string, format: uuid }
+        targetWalletUid: { type: string, format: uuid }
+        amount: { type: number, minimum: 0.01 }
+        comment: { type: string, maxLength: 256 }
+        paymentMethodId: { type: integer, format: int64 }
+
+    TransactionInitResponse:
+      type: object
+      properties:
+        type: { type: string, enum: [DEPOSIT, WITHDRAWAL, TRANSFER] }
+        fee: { type: number }
+        totalAmount: { type: number }
+        available: { type: boolean }
+        currency: { type: string }
+        comment: { type: string }
+
+    TransactionConfirmRequest:
+      type: object
+      required: [walletUid, amount]
+      properties:
+        walletUid: { type: string, format: uuid }
+        targetWalletUid: { type: string, format: uuid }
+        amount: { type: number, minimum: 0.01 }
+        comment: { type: string, maxLength: 256 }
+        paymentMethodId: { type: integer, format: int64 }
+        idempotencyKey: { type: string, maxLength: 64 }
+
+    TransactionConfirmResponse:
+      type: object
+      properties:
+        transactionId: { type: string, format: uuid }
+        status: { type: string }
+        type: { type: string, enum: [DEPOSIT, WITHDRAWAL, TRANSFER] }
+        amount: { type: number }
+        fee: { type: number }
+        createdAt: { type: string, format: date-time }
+
+    TransactionStatusResponse:
+      type: object
+      properties:
+        transactionId: { type: string, format: uuid }
+        userUid: { type: string, format: uuid }
+        walletUid: { type: string, format: uuid }
+        targetWalletUid: { type: string, format: uuid }
+        type: { type: string, enum: [DEPOSIT, WITHDRAWAL, TRANSFER] }
+        status: { type: string }
+        amount: { type: number }
+        fee: { type: number }
+        comment: { type: string }
+        failureReason: { type: string }
+        createdAt: { type: string, format: date-time }
+        modifiedAt: { type: string, format: date-time }
