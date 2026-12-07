@@ -1,0 +1,115 @@
+package com.example.transaction_service.service;
+
+import com.example.transaction_service.domain.WalletStatus;
+import com.example.transaction_service.entity.WalletEntity;
+import com.example.transaction_service.entity.WalletTypeEntity;
+import com.example.transaction_service.exception.ConflictException;
+import com.example.transaction_service.exception.NotFoundException;
+import com.example.transaction_service.exception.RequestValidationException;
+import com.example.transaction_service.repository.WalletRepository;
+import com.example.transaction_service.repository.WalletTypeRepository;
+import net.example.transaction.dto.CreateWalletRequest;
+import net.example.transaction.dto.WalletResponse;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.time.OffsetDateTime;
+import java.time.Clock;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/** Кошельки: создание, чтение и изменение баланса. */
+@Service
+@Transactional
+public class WalletServiceImpl implements WalletService {
+
+    private final WalletRepository wallets;
+    private final WalletTypeRepository walletTypes;
+    private final Clock clock;
+
+    public WalletServiceImpl(WalletRepository wallets, WalletTypeRepository walletTypes, Clock clock) {
+        this.wallets = wallets;
+        this.walletTypes = walletTypes;
+        this.clock = clock;
+    }
+
+    public WalletResponse create(CreateWalletRequest request) {
+        WalletTypeEntity type = walletTypes.findById(request.getWalletTypeUid())
+                .orElseThrow(() -> new RequestValidationException(
+                        Map.of("walletTypeUid", "Тип кошелька не найден")));
+        if (!WalletStatus.ACTIVE.equals(type.getStatus())) {
+            throw new ConflictException("Тип кошелька неактивен: " + type.getUid());
+        }
+
+        WalletEntity wallet = new WalletEntity();
+        wallet.setUid(UUID.randomUUID());
+        wallet.setCreatedAt(now());
+        wallet.setName(request.getName() == null || request.getName().isBlank() ? type.getName() : request.getName());
+        wallet.setWalletTypeUid(type.getUid());
+        wallet.setUserUid(request.getUserUid());
+        wallet.setStatus(WalletStatus.ACTIVE);
+        wallet.setBalance(BigDecimal.ZERO);
+
+        return toResponse(wallets.save(wallet));
+    }
+
+    @Transactional(readOnly = true)
+    public WalletResponse get(UUID uid) {
+        return toResponse(require(uid));
+    }
+
+    @Transactional(readOnly = true)
+    public List<WalletResponse> byUser(UUID userUid) {
+        return wallets.findByUserUidOrderByCreatedAtAsc(userUid).stream()
+                .map(this::toResponse)
+                .toList();
+    }
+
+    @Transactional(readOnly = true)
+    public WalletEntity require(UUID uid) {
+        return wallets.findById(uid)
+                .orElseThrow(() -> new NotFoundException("Кошелёк не найден: " + uid));
+    }
+
+    @Transactional(readOnly = true)
+    public String currencyOf(UUID walletUid) {
+        WalletEntity wallet = require(walletUid);
+        return walletTypes.findById(wallet.getWalletTypeUid())
+                .map(WalletTypeEntity::getCurrencyCode)
+                .orElseThrow(() -> new NotFoundException("Тип кошелька не найден: " + wallet.getWalletTypeUid()));
+    }
+
+    /** Условное списание: 0 строк означает недостаток средств или неактивный кошелёк. */
+    public void debit(UUID walletUid, BigDecimal amount) {
+        int updated = wallets.debit(walletUid, amount, now());
+        if (updated == 0) {
+            throw new ConflictException("Недостаточно средств или кошелёк неактивен: " + walletUid);
+        }
+    }
+
+    public void credit(UUID walletUid, BigDecimal amount) {
+        int updated = wallets.credit(walletUid, amount, now());
+        if (updated == 0) {
+            throw new ConflictException("Кошелёк не найден или неактивен: " + walletUid);
+        }
+    }
+
+    private WalletResponse toResponse(WalletEntity wallet) {
+        WalletResponse response = new WalletResponse();
+        response.setUid(wallet.getUid());
+        response.setCreatedAt(wallet.getCreatedAt());
+        response.setModifiedAt(wallet.getModifiedAt());
+        response.setName(wallet.getName());
+        response.setWalletTypeUid(wallet.getWalletTypeUid());
+        response.setUserUid(wallet.getUserUid());
+        response.setStatus(wallet.getStatus());
+        response.setBalance(wallet.getBalance());
+        return response;
+    }
+
+    private OffsetDateTime now() {
+        return OffsetDateTime.now(clock);
+    }
+}
