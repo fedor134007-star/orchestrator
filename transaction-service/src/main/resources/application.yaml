@@ -4,6 +4,11 @@ server:
 spring:
   application:
     name: transaction-service
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: ${JWT_ISSUER_URI:http://keycloak:8080/realms/individual}
   datasource:
     url: ${POSTGRES_URL:jdbc:postgresql://localhost:5432/transaction}
     username: ${POSTGRES_USER:postgres}
@@ -28,7 +33,10 @@ spring:
       group-id: transaction-service
       auto-offset-reset: earliest
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
-      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: io.apicurio.registry.serde.avro.AvroKafkaDeserializer
+    properties:
+      apicurio.registry.url: ${SCHEMA_REGISTRY_URL:http://schema-registry:8080/apis/registry/v2}
+      apicurio.registry.use-specific-avro-reader: "true"
 
 management:
   endpoints:
@@ -54,7 +62,16 @@ management:
         enabled: false
 
 app:
-  fee-rate: 0.01
+  schema-registry:
+    url: ${SCHEMA_REGISTRY_URL:http://schema-registry:8080/apis/registry/v2}
+  security:
+    enabled: true
+  fee:
+    deposit-rate: 0
+    withdrawal-rate: 0.01
+    transfer-foreign-rate: 0.005
+  transfer-recovery:
+    delay-ms: ${TRANSFER_RECOVERY_DELAY_MS:30000}
   sharding:
     enabled: ${APP_SHARDING_ENABLED:true}
   shards:
@@ -68,3 +85,6 @@ app:
     withdrawal-requested: withdrawal.requested
     withdrawal-completed: withdrawal.completed
     withdrawal-failed: withdrawal.failed
+    payment-status-updated: payment.status.updated
+    payment-status-updated-dlt: payment.status.updated.dlt
+    transaction-status-changed: transaction.status.changed

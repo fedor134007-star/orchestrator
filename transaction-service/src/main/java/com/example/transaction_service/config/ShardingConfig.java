@@ -15,9 +15,11 @@ import java.sql.SQLException;
 /**
  * Шардирование через Apache ShardingSphere JDBC.
  *
- * <p>Данные разложены по двум базам: {@code wallets} и {@code transactions} —
- * по хешу uid, {@code outbox_events} — по хешу id. {@code wallet_types} остаётся
- * справочником и маршрутизируется в первый источник.</p>
+ * <p>Данные разложены по двум базам: {@code wallets}, {@code transactions} и
+ * {@code outbox_events} — по хешу user_uid, чтобы все данные владельца жили на
+ * одном шарде (локальные запросы по владельцу, уникальный индекс идемпотентности).
+ * {@code wallet_types} остаётся справочником. Запросы без ключа шардирования
+ * (например, вычитка outbox) маршрутизируются на все шарды.</p>
  *
  * <p>Flyway накатывается отдельно на каждый шард обычным JDBC-подключением —
  * до создания ShardingSphere DataSource, иначе DDL пришлось бы протаскивать
@@ -68,29 +70,29 @@ public class ShardingConfig {
                         actualDataNodes: ds_${0..1}.wallets
                         databaseStrategy:
                           standard:
-                            shardingColumn: uid
-                            shardingAlgorithmName: uid_mod
+                            shardingColumn: user_uid
+                            shardingAlgorithmName: user_uid_mod
                       transactions:
                         actualDataNodes: ds_${0..1}.transactions
                         databaseStrategy:
                           standard:
-                            shardingColumn: uid
-                            shardingAlgorithmName: uid_mod
+                            shardingColumn: user_uid
+                            shardingAlgorithmName: user_uid_mod
                       outbox_events:
                         actualDataNodes: ds_${0..1}.outbox_events
                         databaseStrategy:
                           standard:
-                            shardingColumn: id
-                            shardingAlgorithmName: id_mod
+                            shardingColumn: user_uid
+                            shardingAlgorithmName: user_uid_mod
                     shardingAlgorithms:
                       uid_mod:
                         type: INLINE
                         props:
                           algorithm-expression: ds_${Math.abs(uid.hashCode()) % 2}
-                      id_mod:
+                      user_uid_mod:
                         type: INLINE
                         props:
-                          algorithm-expression: ds_${Math.abs(id.hashCode()) % 2}
+                          algorithm-expression: ds_${Math.abs(user_uid.hashCode()) % 2}
                 """
                 .replace("__URL0__", url0)
                 .replace("__URL1__", url1)

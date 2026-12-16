@@ -1,6 +1,7 @@
 package com.example.individuals_api.service;
 
 import com.example.individuals_api.client.KeycloakClient;
+import com.example.individuals_api.client.PersonsClient;
 import net.generated.individuals.dto.LoginRequest;
 import net.generated.individuals.dto.RefreshTokenRequest;
 import net.generated.individuals.dto.TokenResponse;
@@ -20,6 +21,9 @@ class TokenServiceImplTest {
     @Mock
     private KeycloakClient keycloakClient;
 
+    @Mock
+    private PersonsClient personsClient;
+
     @InjectMocks
     private TokenServiceImpl tokenService;
 
@@ -36,6 +40,7 @@ class TokenServiceImplTest {
         response.setTokenType("Bearer");
 
         when(keycloakClient.login(request)).thenReturn(Mono.just(response));
+        when(personsClient.getPersonByEmail(request.getEmail())).thenReturn(Mono.empty());
 
         StepVerifier.create(tokenService.login(request))
                 .expectNext(response)

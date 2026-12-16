@@ -18,6 +18,10 @@ public class OutboxEventEntity {
     @Column(name = "aggregate_id", nullable = false)
     private UUID aggregateId;
 
+    /** Владелец — шардирующий ключ outbox (в UPDATE не включается). */
+    @Column(name = "user_uid", updatable = false)
+    private UUID userUid;
+
     @Column(nullable = false, length = 128)
     private String topic;
 
@@ -46,6 +50,14 @@ public class OutboxEventEntity {
 
     public UUID getAggregateId() {
         return aggregateId;
+    }
+
+    public UUID getUserUid() {
+        return userUid;
+    }
+
+    public void setUserUid(UUID userUid) {
+        this.userUid = userUid;
     }
 
     public void setAggregateId(UUID aggregateId) {

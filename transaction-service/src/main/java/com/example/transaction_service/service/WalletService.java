@@ -11,14 +11,20 @@ import java.util.UUID;
 /** Контракт сервиса кошельков. */
 public interface WalletService {
 
-    WalletResponse create(CreateWalletRequest request);
+    WalletResponse create(CreateWalletRequest request, UUID userUid);
 
-    WalletResponse get(UUID uid);
+    WalletResponse get(UUID uid, UUID userUid);
 
     List<WalletResponse> byUser(UUID userUid);
 
-    /** Кошелёк или {@code NotFoundException}. */
+    /** Справочник доступных типов кошельков. */
+    List<net.example.transaction.dto.WalletTypeResponse> walletTypes();
+
+    /** Внутренний доступ без проверки владельца (финализация, перевод на чужой кошелёк). */
     WalletEntity require(UUID uid);
+
+    /** С проверкой владельца: чужой кошелёк → {@code NotFoundException} (404). */
+    WalletEntity require(UUID walletUid, UUID userUid);
 
     /** Валюта кошелька (из типа кошелька). */
     String currencyOf(UUID walletUid);

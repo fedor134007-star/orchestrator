@@ -2,6 +2,7 @@ package com.example.transaction_service.exception;
 
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
+import org.slf4j.MDC;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -31,6 +32,14 @@ public class ProblemDetailsAdvice {
     @ExceptionHandler(ConflictException.class)
     ProblemDetail handleConflict(ConflictException ex, HttpServletRequest request) {
         return problem(HttpStatus.CONFLICT, ProblemTypes.CONFLICT, "Конфликт состояния", ex.getMessage(), request);
+    }
+
+    @ExceptionHandler(IdempotencyKeyReusedException.class)
+    ProblemDetail handleIdempotencyKeyReused(IdempotencyKeyReusedException ex, HttpServletRequest request) {
+        ProblemDetail problem = problem(HttpStatus.CONFLICT, ProblemTypes.IDEMPOTENCY_KEY_REUSED,
+                "Повторное использование ключа идемпотентности", ex.getMessage(), request);
+        problem.setProperty("code", "IDEMPOTENCY_KEY_REUSED");
+        return problem;
     }
 
     @ExceptionHandler(RequestValidationException.class)
@@ -95,6 +104,11 @@ public class ProblemDetailsAdvice {
         problem.setType(type);
         problem.setTitle(title);
         problem.setInstance(URI.create(request.getRequestURI()));
+        // Машиночитаемый код (например, IDEMPOTENCY_KEY_REUSED) + traceId для поиска в Tempo.
+        String path = type.getPath();
+        problem.setProperty("code", path.substring(path.lastIndexOf('/') + 1)
+                .replace('-', '_').toUpperCase(java.util.Locale.ROOT));
+        problem.setProperty("traceId", MDC.get("traceId"));
         return problem;
     }
 }

@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.stereotype.Component;
 
 import java.nio.charset.StandardCharsets;
@@ -30,6 +31,7 @@ public class OutboxPublisher {
     private final Clock clock;
 
     public OutboxPublisher(OutboxEventRepository outbox,
+                           @org.springframework.beans.factory.annotation.Qualifier("kafkaTemplate")
                            KafkaTemplate<?, ?> kafkaTemplate,
                            Clock clock) {
         this.outbox = outbox;
@@ -38,6 +40,7 @@ public class OutboxPublisher {
     }
 
     @Scheduled(fixedDelayString = "${app.outbox.publish-delay-ms:1000}")
+    @Transactional
     public void publish() {
         List<OutboxEventEntity> pending =
                 outbox.findBySentAtIsNullOrderByCreatedAtAsc(PageRequest.of(0, 50));

@@ -4,5 +4,7 @@ package com.example.transaction_service.domain;
 public enum PaymentType {
     DEPOSIT,
     WITHDRAWAL,
-    TRANSFER;
+    TRANSFER,
+    TRANSFER_OUT,
+    TRANSFER_IN;
 }

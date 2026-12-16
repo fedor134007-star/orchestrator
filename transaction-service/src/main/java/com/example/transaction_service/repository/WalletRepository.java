@@ -15,6 +15,9 @@ public interface WalletRepository extends JpaRepository<WalletEntity, UUID> {
 
     List<WalletEntity> findByUserUidOrderByCreatedAtAsc(UUID userUid);
 
+    /** Кошелёк владельца: чужой кошелёк возвращает пустой Optional (404 для клиента). */
+    java.util.Optional<WalletEntity> findByUidAndUserUid(UUID uid, UUID userUid);
+
     /**
      * Условное списание: остаток и статус проверяются в самом UPDATE,
      * поэтому гонка двух списаний не уводит баланс в минус.

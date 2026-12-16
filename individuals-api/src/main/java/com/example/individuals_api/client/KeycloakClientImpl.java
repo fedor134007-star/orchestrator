@@ -31,18 +31,18 @@ public class KeycloakClientImpl implements KeycloakClient {
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Override
-    public Mono<String> register(RegistrationRequest registrationRequest) {
+    public Mono<String> register(RegistrationRequest registrationRequest, UUID userUid) {
         String email = registrationRequest.getEmail();
         String operationId = UUID.randomUUID().toString();
 
         log.info("Starting Keycloak registration, operationId: {}, email: {}", operationId, email);
 
         return tokenProvider.getToken()
-                .flatMap(token -> registerUser(registrationRequest, token, operationId));
+                .flatMap(token -> registerUser(registrationRequest, token, operationId, userUid));
     }
 
-    private Mono<String> registerUser(RegistrationRequest request, String token, String operationId) {
-        KeycloakUserRequest body = KeycloakUserRequest.from(request);
+    private Mono<String> registerUser(RegistrationRequest request, String token, String operationId, UUID userUid) {
+        KeycloakUserRequest body = KeycloakUserRequest.from(request, userUid);
 
         return keycloakWebClient.post()
                 .uri("/admin/realms/{realm}/users", "individual")

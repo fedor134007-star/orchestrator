@@ -25,7 +25,8 @@ public class TransactionEntity {
     @Column(name = "modified_at")
     private OffsetDateTime modifiedAt;
 
-    @Column(name = "user_uid", nullable = false)
+    /** Шардирующий ключ: ShardingSphere запрещает его менять в UPDATE. */
+    @Column(name = "user_uid", nullable = false, updatable = false)
     private UUID userUid;
 
     @Column(name = "wallet_uid", nullable = false)
@@ -58,6 +59,14 @@ public class TransactionEntity {
 
     @Column(name = "idempotency_key", length = 64)
     private String idempotencyKey;
+
+    /** SHA-256 канонического тела запроса confirm — отличает повтор от переиспользования ключа. */
+    @Column(name = "request_hash", length = 64)
+    private String requestHash;
+
+    /** Группа ног перевода (TRANSFER_OUT + TRANSFER_IN). */
+    @Column(name = "group_uid")
+    private UUID groupUid;
 
     public UUID getUid() {
         return uid;
@@ -169,5 +178,21 @@ public class TransactionEntity {
 
     public void setIdempotencyKey(String idempotencyKey) {
         this.idempotencyKey = idempotencyKey;
+    }
+
+    public String getRequestHash() {
+        return requestHash;
+    }
+
+    public void setRequestHash(String requestHash) {
+        this.requestHash = requestHash;
+    }
+
+    public UUID getGroupUid() {
+        return groupUid;
+    }
+
+    public void setGroupUid(UUID groupUid) {
+        this.groupUid = groupUid;
     }
 }

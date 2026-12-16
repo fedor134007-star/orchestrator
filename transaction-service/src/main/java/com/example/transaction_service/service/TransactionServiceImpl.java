@@ -5,6 +5,7 @@ import com.example.transaction_service.domain.TransactionStatus;
 import com.example.transaction_service.entity.TransactionEntity;
 import com.example.transaction_service.entity.WalletEntity;
 import com.example.transaction_service.exception.ConflictException;
+import com.example.transaction_service.exception.IdempotencyKeyReusedException;
 import com.example.transaction_service.exception.NotFoundException;
 import com.example.transaction_service.exception.RequestValidationException;
 import com.example.transaction_service.config.TransactionMetrics;
@@ -26,7 +27,11 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
 import java.time.Clock;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.OffsetDateTime;
+import java.util.HexFormat;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -74,17 +79,19 @@ public class TransactionServiceImpl implements TransactionService {
     // ------------------------------------------------------------------ init
 
     @Transactional(readOnly = true)
-    public TransactionInitResponse init(String type, TransactionInitRequest request) {
+    public TransactionInitResponse init(String type, TransactionInitRequest request, UUID userUid) {
         PaymentType paymentType = parseType(type);
-        WalletEntity wallet = walletService.require(request.getWalletUid());
+        WalletEntity wallet = walletService.require(request.getWalletUid(), userUid);
+        boolean ownTransfer = ownTransfer(paymentType, wallet, request.getTargetWalletUid());
 
         BigDecimal amount = request.getAmount();
-        BigDecimal fee = conditions.fee(amount);
-        BigDecimal total = conditions.total(amount);
+        BigDecimal fee = conditions.fee(paymentType, amount, ownTransfer);
+        BigDecimal total = conditions.total(paymentType, amount, ownTransfer);
 
         boolean available = switch (paymentType) {
             case DEPOSIT -> true;
             case WITHDRAWAL, TRANSFER -> wallet.getBalance().compareTo(total) >= 0;
+            case TRANSFER_OUT, TRANSFER_IN -> throw new IllegalStateException("Ноги перевода не инициализируются");
         };
 
         TransactionInitResponse response = new TransactionInitResponse();
@@ -99,45 +106,83 @@ public class TransactionServiceImpl implements TransactionService {
 
     // --------------------------------------------------------------- confirm
 
-    public TransactionConfirmResponse confirm(String type, TransactionConfirmRequest request) {
+    public TransactionConfirmResponse confirm(String type, TransactionConfirmRequest request, UUID userUid) {
         PaymentType paymentType = parseType(type);
-        WalletEntity wallet = walletService.require(request.getWalletUid());
-        String idempotencyKey = request.getIdempotencyKey();
+        WalletEntity wallet = walletService.require(request.getWalletUid(), userUid);
+        String idempotencyKey = requireValidIdempotencyKey(request.getIdempotencyKey());
+        String requestHash = hashConfirm(paymentType, request);
 
-        // Последовательный повтор: возвращаем исходную операцию.
-        Optional<TransactionEntity> existing = findByIdempotencyKey(wallet, paymentType, idempotencyKey);
-        if (existing.isPresent()) return toConfirmResponse(existing.get());
-
+        // Последовательный повтор: то же тело — исходный результат, другое — 409.
+        Optional<TransactionEntity> existing = findByIdempotencyKey(wallet, idempotencyKey);
+        if (existing.isPresent()) {
+            return replay(existing.get(), requestHash);
+        }
 
         try {
             return transactionTemplate.execute(status -> toConfirmResponse(
-                    doCreate(paymentType, wallet, request, idempotencyKey)));
+                    doCreate(paymentType, wallet, request, idempotencyKey, requestHash)));
         } catch (DataIntegrityViolationException duplicate) {
-            // Конкурентный повтор: уникальный индекс (user_uid, type, idempotency_key)
+            // Конкурентный повтор: уникальный индекс (user_uid, idempotency_key)
             // не дал вставить дубль. Транзакция откатилась — читаем исходную операцию
             // в новой транзакции и возвращаем её клиенту как успешный повтор.
-            return findByIdempotencyKey(wallet, paymentType, idempotencyKey)
-                    .map(this::toConfirmResponse)
+            return findByIdempotencyKey(wallet, idempotencyKey)
+                    .map(found -> replay(found, requestHash))
                     .orElseThrow(() -> duplicate);
         }
     }
 
-    private Optional<TransactionEntity> findByIdempotencyKey(WalletEntity wallet,
-                                                             PaymentType paymentType,
-                                                             String idempotencyKey) {
-        if (idempotencyKey == null || idempotencyKey.isBlank()) {
-            return Optional.empty();
+    /** Повтор с тем же телом — исходный результат; с другим — 409 IDEMPOTENCY_KEY_REUSED. */
+    private TransactionConfirmResponse replay(TransactionEntity existing, String requestHash) {
+        if (existing.getRequestHash() != null && existing.getRequestHash().equals(requestHash)) {
+            return toConfirmResponse(existing);
         }
-        return transactions.findByUserUidAndTypeAndIdempotencyKey(
-                wallet.getUserUid(), paymentType, idempotencyKey);
+        throw new IdempotencyKeyReusedException(
+                "Ключ идемпотентности уже использован с другим запросом: " + existing.getIdempotencyKey());
+    }
+
+    private Optional<TransactionEntity> findByIdempotencyKey(WalletEntity wallet, String idempotencyKey) {
+        return transactions.findByUserUidAndIdempotencyKey(wallet.getUserUid(), idempotencyKey);
+    }
+
+    /** Ключ идемпотентности обязателен: 16–64 символа. */
+    private String requireValidIdempotencyKey(String idempotencyKey) {
+        if (idempotencyKey == null || idempotencyKey.isBlank()
+                || idempotencyKey.length() < 16 || idempotencyKey.length() > 64) {
+            throw new RequestValidationException(Map.of("idempotencyKey",
+                    "Обязателен, длина от 16 до 64 символов"));
+        }
+        return idempotencyKey;
+    }
+
+    /** Свой перевод (между кошельками одного владельца) — без комиссии. */
+    private boolean ownTransfer(PaymentType type, WalletEntity wallet, UUID targetWalletUid) {
+        if (type != PaymentType.TRANSFER || targetWalletUid == null) {
+            return false;
+        }
+        return walletService.require(targetWalletUid).getUserUid().equals(wallet.getUserUid());
+    }
+
+    /** SHA-256 канонического тела запроса: тип + кошелёк + сумма (+ получатель для перевода). */
+    private String hashConfirm(PaymentType paymentType, TransactionConfirmRequest request) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            String canonical = paymentType.name() + "|" + request.getWalletUid() + "|"
+                    + request.getAmount() + "|" + request.getTargetWalletUid();
+            byte[] hash = digest.digest(canonical.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(hash);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 недоступен", ex);
+        }
     }
 
     /** Создание операции — выполняется в отдельной транзакции через {@link TransactionTemplate}. */
     private TransactionEntity doCreate(PaymentType paymentType, WalletEntity wallet,
-                                       TransactionConfirmRequest request, String idempotencyKey) {
+                                       TransactionConfirmRequest request, String idempotencyKey,
+                                       String requestHash) {
         BigDecimal amount = request.getAmount();
-        BigDecimal fee = conditions.fee(amount);
-        BigDecimal total = conditions.total(amount);
+        boolean ownTransfer = ownTransfer(paymentType, wallet, request.getTargetWalletUid());
+        BigDecimal fee = conditions.fee(paymentType, amount, ownTransfer);
+        BigDecimal total = conditions.total(paymentType, amount, ownTransfer);
         OffsetDateTime now = OffsetDateTime.now(clock);
         UUID transactionId = UUID.randomUUID();
 
@@ -146,9 +191,10 @@ public class TransactionServiceImpl implements TransactionService {
                 TransactionEntity tx = newTransaction(transactionId, wallet, amount, fee, paymentType,
                         TransactionStatus.PENDING, now);
                 tx.setIdempotencyKey(idempotencyKey);
+                tx.setRequestHash(requestHash);
                 transactions.saveAndFlush(tx);
                 metrics.created(paymentType, tx.getStatus());
-                outbox.enqueue(transactionId, topics.depositRequested(), depositRequested(tx));
+                outbox.enqueue(transactionId, tx.getUserUid(), topics.depositRequested(), depositRequested(tx));
                 yield tx;
             }
             case WITHDRAWAL -> {
@@ -156,9 +202,10 @@ public class TransactionServiceImpl implements TransactionService {
                 TransactionEntity tx = newTransaction(transactionId, wallet, amount, fee, paymentType,
                         TransactionStatus.PENDING, now);
                 tx.setIdempotencyKey(idempotencyKey);
+                tx.setRequestHash(requestHash);
                 transactions.saveAndFlush(tx);
                 metrics.created(paymentType, tx.getStatus());
-                outbox.enqueue(transactionId, topics.withdrawalRequested(), withdrawalRequested(tx));
+                outbox.enqueue(transactionId, tx.getUserUid(), topics.withdrawalRequested(), withdrawalRequested(tx));
                 yield tx;
             }
             case TRANSFER -> {
@@ -179,22 +226,41 @@ public class TransactionServiceImpl implements TransactionService {
                 walletService.debit(wallet.getUid(), total);
                 walletService.credit(target.getUid(), amount);
 
-                TransactionEntity tx = newTransaction(transactionId, wallet, amount, fee, paymentType,
-                        TransactionStatus.COMPLETED, now);
-                tx.setTargetWalletUid(target.getUid());
-                tx.setIdempotencyKey(idempotencyKey);
-                transactions.saveAndFlush(tx);
-                metrics.created(paymentType, tx.getStatus());
-                yield tx;
+                // Перевод разбит на две ноги; обе фиксируются одной XA-транзакцией.
+                TransactionEntity outLeg = newTransaction(transactionId, wallet, amount, fee,
+                        PaymentType.TRANSFER_OUT, TransactionStatus.COMPLETED, now);
+                outLeg.setTargetWalletUid(target.getUid());
+                outLeg.setGroupUid(transactionId);
+                outLeg.setIdempotencyKey(idempotencyKey);
+                outLeg.setRequestHash(requestHash);
+                transactions.saveAndFlush(outLeg);
+
+                TransactionEntity inLeg = newTransaction(UUID.randomUUID(), target, amount,
+                        BigDecimal.ZERO, PaymentType.TRANSFER_IN, TransactionStatus.COMPLETED, now);
+                inLeg.setGroupUid(transactionId);
+                transactions.saveAndFlush(inLeg);
+
+                metrics.created(paymentType, TransactionStatus.COMPLETED);
+                yield outLeg;
             }
+            case TRANSFER_OUT, TRANSFER_IN -> throw new IllegalStateException(
+                    "Ноги перевода создаются только внутри TRANSFER-ветки");
+        };
+    }
+
+    /** Ноги перевода наружу отдаются как один тип TRANSFER. */
+    private String publicType(PaymentType type) {
+        return switch (type) {
+            case TRANSFER_OUT, TRANSFER_IN -> PaymentType.TRANSFER.name();
+            default -> type.name();
         };
     }
 
     // ---------------------------------------------------------------- status
 
     @Transactional(readOnly = true)
-    public TransactionStatusResponse status(UUID transactionId) {
-        return toStatusResponse(transactions.findById(transactionId)
+    public TransactionStatusResponse status(UUID transactionId, UUID userUid) {
+        return toStatusResponse(transactions.findByUidAndUserUid(transactionId, userUid)
                 .orElseThrow(() -> new NotFoundException("Транзакция не найдена: " + transactionId)));
     }
 
@@ -202,7 +268,55 @@ public class TransactionServiceImpl implements TransactionService {
     public List<TransactionStatusResponse> search(UUID userUid, UUID walletUid, PaymentType type, String status,
                                                   OffsetDateTime dateFrom, OffsetDateTime dateTo,
                                                   int page, int size) {
-        Specification<TransactionEntity> spec = (root, query, cb) -> {
+        PageRequest pageable = PageRequest.of(
+                Math.max(page, 0),
+                Math.min(Math.max(size, 1), 100),
+                Sort.by(Sort.Direction.DESC, "createdAt"));
+
+        return transactions.findAll(searchSpec(userUid, walletUid, type, status, dateFrom, dateTo), pageable)
+                .map(this::toStatusResponse)
+                .getContent();
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public long count(UUID userUid, UUID walletUid, PaymentType type, String status,
+                      OffsetDateTime dateFrom, OffsetDateTime dateTo) {
+        return transactions.count(searchSpec(userUid, walletUid, type, status, dateFrom, dateTo));
+    }
+
+    @Override
+    @Transactional
+    public TransactionStatusResponse cancel(UUID transactionId, UUID userUid) {
+        TransactionEntity transaction = transactions.findByUidAndUserUid(transactionId, userUid)
+                .orElseThrow(() -> new NotFoundException("Транзакция не найдена: " + transactionId));
+
+        if (!TransactionStatus.PENDING.equals(transaction.getStatus())) {
+            throw new ConflictException("Отменить можно только незавершённую операцию: "
+                    + transaction.getStatus());
+        }
+        if (transaction.getType() == PaymentType.TRANSFER
+                || transaction.getType() == PaymentType.TRANSFER_OUT
+                || transaction.getType() == PaymentType.TRANSFER_IN) {
+            throw new ConflictException("Перевод завершается синхронно и не может быть отменён");
+        }
+
+        OffsetDateTime now = OffsetDateTime.now(clock);
+        if (transaction.getType() == PaymentType.WITHDRAWAL) {
+            // Возврат списанной суммы вместе с комиссией.
+            walletService.credit(transaction.getWalletUid(),
+                    transaction.getAmount().add(transaction.getFee()));
+        }
+        transaction.setStatus(TransactionStatus.CANCELLED);
+        transaction.setModifiedAt(now);
+        transactions.save(transaction);
+        return toStatusResponse(transaction);
+    }
+
+    private Specification<TransactionEntity> searchSpec(UUID userUid, UUID walletUid, PaymentType type,
+                                                        String status, OffsetDateTime dateFrom,
+                                                        OffsetDateTime dateTo) {
+        return (root, query, cb) -> {
             List<Predicate> predicates = new ArrayList<>();
             if (userUid != null) {
                 predicates.add(cb.equal(root.get("userUid"), userUid));
@@ -224,13 +338,6 @@ public class TransactionServiceImpl implements TransactionService {
             }
             return cb.and(predicates.toArray(new Predicate[0]));
         };
-
-        PageRequest pageable = PageRequest.of(
-                Math.max(page, 0),
-                Math.min(Math.max(size, 1), 100),
-                Sort.by(Sort.Direction.DESC, "createdAt"));
-
-        return transactions.findAll(spec, pageable).map(this::toStatusResponse).getContent();
     }
 
     // --------------------------------------------------------------- helpers
@@ -286,7 +393,7 @@ public class TransactionServiceImpl implements TransactionService {
         TransactionConfirmResponse response = new TransactionConfirmResponse();
         response.setTransactionId(tx.getUid());
         response.setStatus(tx.getStatus());
-        response.setType(TransactionConfirmResponse.TypeEnum.valueOf(tx.getType().name()));
+        response.setType(TransactionConfirmResponse.TypeEnum.valueOf(publicType(tx.getType())));
         response.setAmount(tx.getAmount());
         response.setFee(tx.getFee());
         response.setCreatedAt(tx.getCreatedAt());
@@ -299,7 +406,7 @@ public class TransactionServiceImpl implements TransactionService {
         response.setUserUid(tx.getUserUid());
         response.setWalletUid(tx.getWalletUid());
         response.setTargetWalletUid(tx.getTargetWalletUid());
-        response.setType(TransactionStatusResponse.TypeEnum.valueOf(tx.getType().name()));
+        response.setType(TransactionStatusResponse.TypeEnum.valueOf(publicType(tx.getType())));
         response.setStatus(tx.getStatus());
         response.setAmount(tx.getAmount());
         response.setFee(tx.getFee());

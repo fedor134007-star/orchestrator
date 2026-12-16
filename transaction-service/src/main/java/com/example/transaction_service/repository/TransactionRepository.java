@@ -15,9 +15,17 @@ import java.util.UUID;
 public interface TransactionRepository extends JpaRepository<TransactionEntity, UUID>,
         JpaSpecificationExecutor<TransactionEntity> {
 
-    Optional<TransactionEntity> findByUserUidAndTypeAndIdempotencyKey(UUID userUid,
-                                                                      PaymentType type,
-                                                                      String idempotencyKey);
+    /** Операция владельца: чужая возвращает пустой Optional (404 для клиента). */
+    Optional<TransactionEntity> findByUidAndUserUid(UUID uid, UUID userUid);
+
+    /** Ключ идемпотентности уникален в рамках владельца. */
+    Optional<TransactionEntity> findByUserUidAndIdempotencyKey(UUID userUid, String idempotencyKey);
+
+    /** Все ноги заданного типа — recovery-джоб переводов (полный обход шардов). */
+    java.util.List<TransactionEntity> findByType(PaymentType type);
+
+    /** Парная нога перевода в группе. */
+    Optional<TransactionEntity> findByGroupUidAndType(UUID groupUid, PaymentType type);
 
     /**
      * Блокировка строки операции для идемпотентной финализации:

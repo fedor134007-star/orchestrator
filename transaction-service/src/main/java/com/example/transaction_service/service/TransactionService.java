@@ -15,13 +15,20 @@ import java.util.UUID;
 public interface TransactionService {
 
     /** Расчёт условий без записи в БД. */
-    TransactionInitResponse init(String type, TransactionInitRequest request);
+    TransactionInitResponse init(String type, TransactionInitRequest request, UUID userUid);
 
     /** Создание операции; идемпотентно по idempotencyKey. */
-    TransactionConfirmResponse confirm(String type, TransactionConfirmRequest request);
+    TransactionConfirmResponse confirm(String type, TransactionConfirmRequest request, UUID userUid);
 
-    TransactionStatusResponse status(UUID transactionId);
+    TransactionStatusResponse status(UUID transactionId, UUID userUid);
 
     List<TransactionStatusResponse> search(UUID userUid, UUID walletUid, PaymentType type, String status,
                                            OffsetDateTime dateFrom, OffsetDateTime dateTo, int page, int size);
+
+    /** Общее число операций по тем же фильтрам (без пагинации) — для totalItems. */
+    long count(UUID userUid, UUID walletUid, PaymentType type, String status,
+               OffsetDateTime dateFrom, OffsetDateTime dateTo);
+
+    /** Отмена незавершённой операции: вывод возвращает деньги, депозит просто закрывается. */
+    TransactionStatusResponse cancel(UUID transactionId, UUID userUid);
 }

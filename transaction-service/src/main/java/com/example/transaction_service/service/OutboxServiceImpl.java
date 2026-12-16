@@ -27,10 +27,11 @@ public class OutboxServiceImpl implements OutboxService {
         this.clock = clock;
     }
 
-    public void enqueue(UUID aggregateId, String topic, Object payload) {
+    public void enqueue(UUID aggregateId, UUID userUid, String topic, Object payload) {
         OutboxEventEntity event = new OutboxEventEntity();
         event.setId(UUID.randomUUID());
         event.setAggregateId(aggregateId);
+        event.setUserUid(userUid);
         event.setTopic(topic);
         event.setPayload(json.writeValueAsString(payload));
         event.setTraceContext(MDC.get("traceId"));

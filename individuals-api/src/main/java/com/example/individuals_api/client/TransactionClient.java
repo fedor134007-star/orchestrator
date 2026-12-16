@@ -5,6 +5,8 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.util.MultiValueMap;
 import reactor.core.publisher.Mono;
 
+import java.util.UUID;
+
 /**
  * Порт доступа к transaction-service.
  *
@@ -13,8 +15,9 @@ import reactor.core.publisher.Mono;
  */
 public interface TransactionClient {
 
-    <T> Mono<ResponseEntity<T>> post(String path, Object body, ParameterizedTypeReference<T> responseType);
+    <T> Mono<ResponseEntity<T>> post(String path, Object body, ParameterizedTypeReference<T> responseType,
+                                      UUID userUid);
 
     <T> Mono<ResponseEntity<T>> get(String path, MultiValueMap<String, String> query,
-                                    ParameterizedTypeReference<T> responseType);
+                                    ParameterizedTypeReference<T> responseType, UUID userUid);
 }

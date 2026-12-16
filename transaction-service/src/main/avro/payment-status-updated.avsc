@@ -1,0 +1,11 @@
+{
+  "type": "record",
+  "name": "PaymentStatusUpdated",
+  "namespace": "com.example.transaction_service.messaging.avro",
+  "fields": [
+    {"name": "transactionId", "type": "string"},
+    {"name": "status", "type": {"type": "enum", "name": "PaymentStatus", "symbols": ["SUCCESS", "FAILED"]}},
+    {"name": "amount", "type": "string"},
+    {"name": "failureReason", "type": ["null", "string"], "default": null}
+  ]
+}

@@ -67,6 +67,8 @@ dependencies {
 
     // WEB
     implementation("org.springframework.boot:spring-boot-starter-web")
+    implementation("org.springframework.boot:spring-boot-starter-security")
+    implementation("org.springframework.boot:spring-boot-starter-oauth2-resource-server")
     implementation("org.springframework.boot:spring-boot-starter-validation")
 
     // PERSISTENCE
@@ -82,6 +84,7 @@ dependencies {
 
     // KAFKA
     implementation("org.springframework.boot:spring-boot-starter-kafka")
+    implementation("io.apicurio:apicurio-registry-serdes-avro-serde:2.6.9.Final")
 
     // OBSERVABILITY
     implementation("org.springframework.boot:spring-boot-starter-opentelemetry")
@@ -100,6 +103,7 @@ dependencies {
     testImplementation("org.testcontainers:testcontainers-postgresql")
     testImplementation("org.testcontainers:testcontainers-junit-jupiter")
     testImplementation("org.springframework.kafka:spring-kafka-test")
+    testImplementation("org.springframework.security:spring-security-test")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 

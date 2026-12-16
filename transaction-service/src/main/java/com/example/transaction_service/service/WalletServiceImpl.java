@@ -35,7 +35,7 @@ public class WalletServiceImpl implements WalletService {
         this.clock = clock;
     }
 
-    public WalletResponse create(CreateWalletRequest request) {
+    public WalletResponse create(CreateWalletRequest request, UUID userUid) {
         WalletTypeEntity type = walletTypes.findById(request.getWalletTypeUid())
                 .orElseThrow(() -> new RequestValidationException(
                         Map.of("walletTypeUid", "Тип кошелька не найден")));
@@ -48,7 +48,7 @@ public class WalletServiceImpl implements WalletService {
         wallet.setCreatedAt(now());
         wallet.setName(request.getName() == null || request.getName().isBlank() ? type.getName() : request.getName());
         wallet.setWalletTypeUid(type.getUid());
-        wallet.setUserUid(request.getUserUid());
+        wallet.setUserUid(userUid); // владелец — из токена/заголовка, не из тела
         wallet.setStatus(WalletStatus.ACTIVE);
         wallet.setBalance(BigDecimal.ZERO);
 
@@ -56,11 +56,26 @@ public class WalletServiceImpl implements WalletService {
     }
 
     @Transactional(readOnly = true)
-    public WalletResponse get(UUID uid) {
-        return toResponse(require(uid));
+    public WalletResponse get(UUID uid, UUID userUid) {
+        return toResponse(require(uid, userUid));
     }
 
     @Transactional(readOnly = true)
+    @Override
+    public List<net.example.transaction.dto.WalletTypeResponse> walletTypes() {
+        return walletTypes.findAll().stream()
+                .map(type -> {
+                    net.example.transaction.dto.WalletTypeResponse response =
+                            new net.example.transaction.dto.WalletTypeResponse();
+                    response.setUid(type.getUid());
+                    response.setName(type.getName());
+                    response.setCurrencyCode(type.getCurrencyCode());
+                    response.setStatus(type.getStatus());
+                    return response;
+                })
+                .toList();
+    }
+
     public List<WalletResponse> byUser(UUID userUid) {
         return wallets.findByUserUidOrderByCreatedAtAsc(userUid).stream()
                 .map(this::toResponse)
@@ -71,6 +86,12 @@ public class WalletServiceImpl implements WalletService {
     public WalletEntity require(UUID uid) {
         return wallets.findById(uid)
                 .orElseThrow(() -> new NotFoundException("Кошелёк не найден: " + uid));
+    }
+
+    @Transactional(readOnly = true)
+    public WalletEntity require(UUID walletUid, UUID userUid) {
+        return wallets.findByUidAndUserUid(walletUid, userUid)
+                .orElseThrow(() -> new NotFoundException("Кошелёк не найден: " + walletUid));
     }
 
     @Transactional(readOnly = true)

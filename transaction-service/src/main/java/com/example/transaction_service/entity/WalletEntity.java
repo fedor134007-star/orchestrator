@@ -28,7 +28,8 @@ public class WalletEntity {
     @Column(name = "wallet_type_uid", nullable = false)
     private UUID walletTypeUid;
 
-    @Column(name = "user_uid", nullable = false)
+    /** Шардирующий ключ: ShardingSphere запрещает его менять в UPDATE. */
+    @Column(name = "user_uid", nullable = false, updatable = false)
     private UUID userUid;
 
     @Column(nullable = false, length = 30)

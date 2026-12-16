@@ -40,6 +40,7 @@ public class SecurityConfig {
                         .pathMatchers("/api/v1/auth/me").authenticated()
                         // Транзакции и кошельки — проксируются в transaction-service
                         .pathMatchers("/api/v1/wallets", "/api/v1/wallets/**").authenticated()
+                        .pathMatchers("/api/v1/wallet-types").authenticated()
                         .pathMatchers("/api/v1/transactions", "/api/v1/transactions/**").authenticated()
                         // Actuator
                         .pathMatchers("/actuator/health").permitAll()

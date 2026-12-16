@@ -41,7 +41,7 @@ class AuthControllerIntegrationTest {
         req.setLastName("Test");
 
         client().post()
-                .uri("/api/v1/auth/register")
+                .uri("/api/v1/auth/registration")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(Mono.just(req), RegistrationRequest.class)
                 .exchange()
@@ -79,7 +79,7 @@ class AuthControllerIntegrationTest {
         req.setRefreshToken(refreshToken);
 
         client().post()
-                .uri("/api/v1/auth/refresh")
+                .uri("/api/v1/auth/refresh-token")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(Mono.just(req), RefreshTokenRequest.class)
                 .exchange()

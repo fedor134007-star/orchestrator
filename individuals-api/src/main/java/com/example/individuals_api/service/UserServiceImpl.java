@@ -48,7 +48,7 @@ public class UserServiceImpl implements UserService {
 
                     // Компенсация относится ТОЛЬКО к шагу регистрации в Keycloak:
                     // если учётная запись в IdP не создана, доменный пользователь «висячий».
-                    return compensateOnKeycloakFailure(keycloakClient.register(request), userUid)
+                    return compensateOnKeycloakFailure(keycloakClient.register(request, userUid), userUid)
                             .flatMap(keycloakUserId -> {
                                 log.info("User registered in Keycloak with id: {}", keycloakUserId);
 

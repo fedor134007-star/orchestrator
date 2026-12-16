@@ -71,13 +71,48 @@ paths:
             type: string
       responses:
         '200':
-          description: Список кошельков пользователя
+          description: Список кошельков пользователя с общим количеством
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/WalletResponse'
+                $ref: '#/components/schemas/WalletListResponse'
+
+  /wallet-types:
+    get:
+      tags: [wallets]
+      operationId: getWalletTypes
+      summary: Список доступных типов кошельков
+      responses:
+        '200':
+          description: Типы кошельков
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletTypeListResponse'
+
+  /transactions/{transactionId}/cancel:
+    post:
+      tags: [transactions]
+      operationId: cancelTransaction
+      summary: Отмена незавершённой операции (deposit/withdrawal)
+      parameters:
+        - name: transactionId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Операция отменена
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransactionStatusResponse'
+        '404':
+          description: Транзакция не найдена
+        '409':
+          description: Операция уже завершена или не может быть отменена
 
   # ------------------------------------------------------------ Transactions
   /transactions/{type}/init:
@@ -220,13 +255,11 @@ paths:
             default: 20
       responses:
         '200':
-          description: Список транзакций
+          description: Список транзакций с общим количеством
           content:
             application/json:
               schema:
-                type: array
-                items:
-                  $ref: '#/components/schemas/TransactionStatusResponse'
+                $ref: '#/components/schemas/TransactionSearchResponse'
 
 components:
   schemas:
@@ -237,11 +270,48 @@ components:
         type: { type: string }
         title: { type: string }
         status: { type: integer }
+        code: { type: string }
+        traceId: { type: string }
         detail: { type: string }
         instance: { type: string }
         errors:
           type: object
           additionalProperties: { type: string }
+
+    WalletListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WalletResponse'
+        totalItems: { type: integer }
+
+    TransactionSearchResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TransactionStatusResponse'
+        totalItems: { type: integer }
+
+    WalletTypeResponse:
+      type: object
+      properties:
+        uid: { type: string, format: uuid }
+        name: { type: string }
+        currencyCode: { type: string }
+        status: { type: string }
+
+    WalletTypeListResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/WalletTypeResponse'
+        totalItems: { type: integer }
 
     CreateWalletRequest:
       type: object
@@ -261,7 +331,7 @@ components:
         walletTypeUid: { type: string, format: uuid }
         userUid: { type: string, format: uuid }
         status: { type: string }
-        balance: { type: number }
+        balance: { type: string, format: decimal }
 
     TransactionInitRequest:
       type: object
@@ -269,7 +339,7 @@ components:
       properties:
         walletUid: { type: string, format: uuid }
         targetWalletUid: { type: string, format: uuid }
-        amount: { type: number, minimum: 0.01 }
+        amount: { type: string, format: decimal, minimum: 0.01 }
         comment: { type: string, maxLength: 256 }
         paymentMethodId: { type: integer, format: int64 }
 
@@ -277,8 +347,8 @@ components:
       type: object
       properties:
         type: { type: string, enum: [DEPOSIT, WITHDRAWAL, TRANSFER] }
-        fee: { type: number }
-        totalAmount: { type: number }
+        fee: { type: string, format: decimal }
+        totalAmount: { type: string, format: decimal }
         available: { type: boolean }
         currency: { type: string }
         comment: { type: string }
@@ -289,7 +359,7 @@ components:
       properties:
         walletUid: { type: string, format: uuid }
         targetWalletUid: { type: string, format: uuid }
-        amount: { type: number, minimum: 0.01 }
+        amount: { type: string, format: decimal, minimum: 0.01 }
         comment: { type: string, maxLength: 256 }
         paymentMethodId: { type: integer, format: int64 }
         idempotencyKey: { type: string, maxLength: 64 }
@@ -300,8 +370,8 @@ components:
         transactionId: { type: string, format: uuid }
         status: { type: string }
         type: { type: string, enum: [DEPOSIT, WITHDRAWAL, TRANSFER] }
-        amount: { type: number }
-        fee: { type: number }
+        amount: { type: string, format: decimal }
+        fee: { type: string, format: decimal }
         createdAt: { type: string, format: date-time }
 
     TransactionStatusResponse:
@@ -313,8 +383,8 @@ components:
         targetWalletUid: { type: string, format: uuid }
         type: { type: string, enum: [DEPOSIT, WITHDRAWAL, TRANSFER] }
         status: { type: string }
-        amount: { type: number }
-        fee: { type: number }
+        amount: { type: string, format: decimal }
+        fee: { type: string, format: decimal }
         comment: { type: string }
         failureReason: { type: string }
         createdAt: { type: string, format: date-time }
