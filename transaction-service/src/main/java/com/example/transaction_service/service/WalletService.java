@@ -20,11 +20,17 @@ public interface WalletService {
     /** Справочник доступных типов кошельков. */
     List<net.example.transaction.dto.WalletTypeResponse> walletTypes();
 
-    /** Внутренний доступ без проверки владельца (финализация, перевод на чужой кошелёк). */
+    /** Внутренний доступ без проверки владельца (финализация, списание/зачисление). */
     WalletEntity require(UUID uid);
 
-    /** С проверкой владельца: чужой кошелёк → {@code NotFoundException} (404). */
+    /** С проверкой владельца: чужой кошелёк → {@code NotFoundException(WALLET_NOT_FOUND)} (404). */
     WalletEntity require(UUID walletUid, UUID userUid);
+
+    /** Кошелёк-получатель перевода: отсутствие → {@code NotFoundException(RECIPIENT_NOT_FOUND)}. */
+    WalletEntity requireRecipient(UUID walletUid);
+
+    /** Блокировка кошелька владельца на время транзакции (сериализация confirm). */
+    WalletEntity requireForUpdate(UUID walletUid, UUID userUid);
 
     /** Валюта кошелька (из типа кошелька). */
     String currencyOf(UUID walletUid);

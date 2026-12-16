@@ -10,6 +10,7 @@ import net.example.transaction.dto.TransactionInitRequest;
 import net.example.transaction.dto.TransactionInitResponse;
 import net.example.transaction.dto.TransactionSearchResponse;
 import net.example.transaction.dto.TransactionStatusResponse;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
 
@@ -36,7 +37,8 @@ public class TransactionApiDelegateImpl implements TransactionsApiDelegate {
     @Override
     public ResponseEntity<TransactionConfirmResponse> confirmTransaction(String type,
                                                                          TransactionConfirmRequest transactionConfirmRequest) {
-        return ResponseEntity.ok(transactionService.confirm(type, transactionConfirmRequest, requireUser()));
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(transactionService.confirm(type, transactionConfirmRequest, requireUser()));
     }
 
     @Override

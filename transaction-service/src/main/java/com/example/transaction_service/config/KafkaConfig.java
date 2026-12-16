@@ -17,7 +17,6 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
 import org.springframework.kafka.listener.DefaultErrorHandler;
-import org.springframework.util.backoff.FixedBackOff;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -89,17 +88,32 @@ public class KafkaConfig {
     }
 
     /**
-     * Три попытки с растущей задержкой (2с, 4с); после — в DLT.
+     * Три попытки с растущей задержкой (2с, затем 4с); после — в DLT.
      * Невалидные события (неверный итог, неизвестная транзакция, TRANSFER)
      * не ретраятся и уходят в DLT сразу.
      */
     @Bean
-    DefaultErrorHandler paymentErrorHandler(KafkaTemplate<?, ?> dltKafkaTemplate) {
+    DefaultErrorHandler paymentErrorHandler(KafkaTemplate<?, ?> dltKafkaTemplate,
+                                            TransactionMetrics metrics) {
         DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
                 (KafkaOperations<Object, Object>) dltKafkaTemplate,
                 (record, ex) -> new TopicPartition(record.topic() + ".dlt", record.partition()));
-        DefaultErrorHandler handler = new DefaultErrorHandler(recoverer, new FixedBackOff(2000L, 2L));
+        DefaultErrorHandler handler = new DefaultErrorHandler((record, ex) -> {
+            metrics.dltPublished(isInvalidEvent(ex) ? "invalid_event" : "retries_exhausted");
+            recoverer.accept(record, ex);
+        }, new GrowingBackOff(2000L, 4000L));
         handler.addNotRetryableExceptions(InvalidPaymentEventException.class);
         return handler;
+    }
+
+    private static boolean isInvalidEvent(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof InvalidPaymentEventException) {
+                return true;
+            }
+            current = current.getCause();
+        }
+        return false;
     }
 }

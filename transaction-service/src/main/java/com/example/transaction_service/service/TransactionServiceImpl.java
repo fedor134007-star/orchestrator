@@ -5,6 +5,7 @@ import com.example.transaction_service.domain.TransactionStatus;
 import com.example.transaction_service.entity.TransactionEntity;
 import com.example.transaction_service.entity.WalletEntity;
 import com.example.transaction_service.exception.ConflictException;
+import com.example.transaction_service.exception.ErrorCode;
 import com.example.transaction_service.exception.IdempotencyKeyReusedException;
 import com.example.transaction_service.exception.NotFoundException;
 import com.example.transaction_service.exception.RequestValidationException;
@@ -57,6 +58,7 @@ public class TransactionServiceImpl implements TransactionService {
     private final Clock clock;
     private final TransactionTemplate transactionTemplate;
     private final TransactionMetrics metrics;
+    private final TransactionTerminalTransition transition;
 
     public TransactionServiceImpl(WalletService walletService,
                               TransactionRepository transactions,
@@ -65,7 +67,8 @@ public class TransactionServiceImpl implements TransactionService {
                               KafkaTopics topics,
                               Clock clock,
                               TransactionTemplate transactionTemplate,
-                              TransactionMetrics metrics) {
+                              TransactionMetrics metrics,
+                              TransactionTerminalTransition transition) {
         this.walletService = walletService;
         this.transactions = transactions;
         this.outbox = outbox;
@@ -74,6 +77,7 @@ public class TransactionServiceImpl implements TransactionService {
         this.clock = clock;
         this.transactionTemplate = transactionTemplate;
         this.metrics = metrics;
+        this.transition = transition;
     }
 
     // ------------------------------------------------------------------ init
@@ -108,27 +112,35 @@ public class TransactionServiceImpl implements TransactionService {
 
     public TransactionConfirmResponse confirm(String type, TransactionConfirmRequest request, UUID userUid) {
         PaymentType paymentType = parseType(type);
-        WalletEntity wallet = walletService.require(request.getWalletUid(), userUid);
         String idempotencyKey = requireValidIdempotencyKey(request.getIdempotencyKey());
         String requestHash = hashConfirm(paymentType, request);
 
-        // Последовательный повтор: то же тело — исходный результат, другое — 409.
-        Optional<TransactionEntity> existing = findByIdempotencyKey(wallet, idempotencyKey);
-        if (existing.isPresent()) {
-            return replay(existing.get(), requestHash);
-        }
-
         try {
-            return transactionTemplate.execute(status -> toConfirmResponse(
-                    doCreate(paymentType, wallet, request, idempotencyKey, requestHash)));
+            return transactionTemplate.execute(status -> {
+                // Сериализуем confirm по кошельку владельца: повтор проверяем ДО любого списания.
+                WalletEntity wallet = walletService.requireForUpdate(request.getWalletUid(), userUid);
+                Optional<TransactionEntity> existing = findByIdempotencyKey(wallet, idempotencyKey);
+                if (existing.isPresent()) {
+                    return replay(existing.get(), requestHash);
+                }
+                return toConfirmResponse(doCreate(paymentType, wallet, request, idempotencyKey, requestHash));
+            });
         } catch (DataIntegrityViolationException duplicate) {
-            // Конкурентный повтор: уникальный индекс (user_uid, idempotency_key)
-            // не дал вставить дубль. Транзакция откатилась — читаем исходную операцию
-            // в новой транзакции и возвращаем её клиенту как успешный повтор.
-            return findByIdempotencyKey(wallet, idempotencyKey)
-                    .map(found -> replay(found, requestHash))
-                    .orElseThrow(() -> duplicate);
+            // Конкурентный повтор по уникальному индексу (user_uid, idempotency_key):
+            // транзакция откатилась — в новой транзакции возвращаем исходную операцию.
+            return replayIfExists(userUid, idempotencyKey, requestHash).orElseThrow(() -> duplicate);
+        } catch (ConflictException conflict) {
+            // Пока ждали блокировку/списание, операция с этим ключом могла успеть создаться
+            // (например, повторный вывод при нехватке средств на втором списании).
+            return replayIfExists(userUid, idempotencyKey, requestHash).orElseThrow(() -> conflict);
         }
+    }
+
+    private Optional<TransactionConfirmResponse> replayIfExists(UUID userUid, String idempotencyKey,
+                                                                String requestHash) {
+        return transactionTemplate.execute(status ->
+                transactions.findByUserUidAndIdempotencyKey(userUid, idempotencyKey)
+                        .map(found -> replay(found, requestHash)));
     }
 
     /** Повтор с тем же телом — исходный результат; с другим — 409 IDEMPOTENCY_KEY_REUSED. */
@@ -159,7 +171,7 @@ public class TransactionServiceImpl implements TransactionService {
         if (type != PaymentType.TRANSFER || targetWalletUid == null) {
             return false;
         }
-        return walletService.require(targetWalletUid).getUserUid().equals(wallet.getUserUid());
+        return walletService.requireRecipient(targetWalletUid).getUserUid().equals(wallet.getUserUid());
     }
 
     /** SHA-256 канонического тела запроса: тип + кошелёк + сумма (+ получатель для перевода). */
@@ -213,22 +225,23 @@ public class TransactionServiceImpl implements TransactionService {
                     throw new RequestValidationException(
                             Map.of("targetWalletUid", "Обязателен для transfer"));
                 }
-                WalletEntity target = walletService.require(request.getTargetWalletUid());
+                WalletEntity target = walletService.requireRecipient(request.getTargetWalletUid());
                 if (target.getUid().equals(wallet.getUid())) {
                     throw new RequestValidationException(
                             Map.of("targetWalletUid", "Нельзя перевести на тот же кошелёк"));
                 }
                 if (!walletService.currencyOf(wallet.getUid())
                         .equals(walletService.currencyOf(target.getUid()))) {
-                    throw new ConflictException("Валюты кошельков не совпадают");
+                    throw new ConflictException(ErrorCode.CURRENCY_MISMATCH, "Валюты кошельков не совпадают");
                 }
 
                 walletService.debit(wallet.getUid(), total);
                 walletService.credit(target.getUid(), amount);
 
-                // Перевод разбит на две ноги; обе фиксируются одной XA-транзакцией.
+                // Перевод разбит на две ноги; создаём их PENDING и завершаем после
+                // успешных списания/зачисления — незавершённые ноги подхватит recovery.
                 TransactionEntity outLeg = newTransaction(transactionId, wallet, amount, fee,
-                        PaymentType.TRANSFER_OUT, TransactionStatus.COMPLETED, now);
+                        PaymentType.TRANSFER_OUT, TransactionStatus.PENDING, now);
                 outLeg.setTargetWalletUid(target.getUid());
                 outLeg.setGroupUid(transactionId);
                 outLeg.setIdempotencyKey(idempotencyKey);
@@ -236,8 +249,15 @@ public class TransactionServiceImpl implements TransactionService {
                 transactions.saveAndFlush(outLeg);
 
                 TransactionEntity inLeg = newTransaction(UUID.randomUUID(), target, amount,
-                        BigDecimal.ZERO, PaymentType.TRANSFER_IN, TransactionStatus.COMPLETED, now);
+                        BigDecimal.ZERO, PaymentType.TRANSFER_IN, TransactionStatus.PENDING, now);
                 inLeg.setGroupUid(transactionId);
+                transactions.saveAndFlush(inLeg);
+
+                outLeg.setStatus(TransactionStatus.COMPLETED);
+                outLeg.setModifiedAt(now);
+                inLeg.setStatus(TransactionStatus.COMPLETED);
+                inLeg.setModifiedAt(now);
+                transactions.saveAndFlush(outLeg);
                 transactions.saveAndFlush(inLeg);
 
                 metrics.created(paymentType, TransactionStatus.COMPLETED);
@@ -261,7 +281,8 @@ public class TransactionServiceImpl implements TransactionService {
     @Transactional(readOnly = true)
     public TransactionStatusResponse status(UUID transactionId, UUID userUid) {
         return toStatusResponse(transactions.findByUidAndUserUid(transactionId, userUid)
-                .orElseThrow(() -> new NotFoundException("Транзакция не найдена: " + transactionId)));
+                .orElseThrow(() -> new NotFoundException(ErrorCode.TRANSACTION_NOT_FOUND,
+                        "Транзакция не найдена: " + transactionId)));
     }
 
     @Transactional(readOnly = true)
@@ -288,29 +309,24 @@ public class TransactionServiceImpl implements TransactionService {
     @Override
     @Transactional
     public TransactionStatusResponse cancel(UUID transactionId, UUID userUid) {
-        TransactionEntity transaction = transactions.findByUidAndUserUid(transactionId, userUid)
-                .orElseThrow(() -> new NotFoundException("Транзакция не найдена: " + transactionId));
+        // Владельческая блокировка: отмена и финализация идут через один защищённый переход.
+        TransactionEntity transaction = transactions.findByUidAndUserUidForUpdate(transactionId, userUid)
+                .orElseThrow(() -> new NotFoundException(ErrorCode.TRANSACTION_NOT_FOUND,
+                        "Транзакция не найдена: " + transactionId));
 
-        if (!TransactionStatus.PENDING.equals(transaction.getStatus())) {
-            throw new ConflictException("Отменить можно только незавершённую операцию: "
-                    + transaction.getStatus());
-        }
-        if (transaction.getType() == PaymentType.TRANSFER
-                || transaction.getType() == PaymentType.TRANSFER_OUT
-                || transaction.getType() == PaymentType.TRANSFER_IN) {
-            throw new ConflictException("Перевод завершается синхронно и не может быть отменён");
+        if (!TransactionStatus.PENDING.equals(transaction.getStatus()) || isTransfer(transaction.getType())) {
+            throw new ConflictException(ErrorCode.TRANSACTION_NOT_CANCELLABLE,
+                    "Отменить можно только незавершённую операцию: " + transaction.getStatus());
         }
 
-        OffsetDateTime now = OffsetDateTime.now(clock);
-        if (transaction.getType() == PaymentType.WITHDRAWAL) {
-            // Возврат списанной суммы вместе с комиссией.
-            walletService.credit(transaction.getWalletUid(),
-                    transaction.getAmount().add(transaction.getFee()));
-        }
-        transaction.setStatus(TransactionStatus.CANCELLED);
-        transaction.setModifiedAt(now);
-        transactions.save(transaction);
+        transition.cancel(transaction);
         return toStatusResponse(transaction);
+    }
+
+    private boolean isTransfer(PaymentType type) {
+        return type == PaymentType.TRANSFER
+                || type == PaymentType.TRANSFER_OUT
+                || type == PaymentType.TRANSFER_IN;
     }
 
     private Specification<TransactionEntity> searchSpec(UUID userUid, UUID walletUid, PaymentType type,
@@ -325,7 +341,14 @@ public class TransactionServiceImpl implements TransactionService {
                 predicates.add(cb.equal(root.get("walletUid"), walletUid));
             }
             if (type != null) {
-                predicates.add(cb.equal(root.get("type"), type));
+                if (type == PaymentType.TRANSFER) {
+                    // Наружу обе ноги отдаются как TRANSFER — фильтр по нему должен
+                    // находить и TRANSFER_OUT, и TRANSFER_IN (и старые TRANSFER).
+                    predicates.add(root.get("type").in(
+                            PaymentType.TRANSFER, PaymentType.TRANSFER_OUT, PaymentType.TRANSFER_IN));
+                } else {
+                    predicates.add(cb.equal(root.get("type"), type));
+                }
             }
             if (status != null) {
                 predicates.add(cb.equal(root.get("status"), status));

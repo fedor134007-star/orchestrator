@@ -24,6 +24,9 @@ public interface TransactionRepository extends JpaRepository<TransactionEntity, 
     /** Все ноги заданного типа — recovery-джоб переводов (полный обход шардов). */
     java.util.List<TransactionEntity> findByType(PaymentType type);
 
+    /** Незавершённые ноги заданного типа — кандидаты на восстановление перевода. */
+    java.util.List<TransactionEntity> findByTypeAndStatus(PaymentType type, String status);
+
     /** Парная нога перевода в группе. */
     Optional<TransactionEntity> findByGroupUidAndType(UUID groupUid, PaymentType type);
 
@@ -34,4 +37,13 @@ public interface TransactionRepository extends JpaRepository<TransactionEntity, 
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select t from TransactionEntity t where t.uid = :uid")
     Optional<TransactionEntity> findForUpdate(@Param("uid") UUID uid);
+
+    /**
+     * Блокировка строки операции владельца (отмена): чужая/неизвестная — пусто (404).
+     * Тот же защищённый переход PENDING → терминальный статус, что и у финализации.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select t from TransactionEntity t where t.uid = :uid and t.userUid = :userUid")
+    Optional<TransactionEntity> findByUidAndUserUidForUpdate(@Param("uid") UUID uid,
+                                                             @Param("userUid") UUID userUid);
 }

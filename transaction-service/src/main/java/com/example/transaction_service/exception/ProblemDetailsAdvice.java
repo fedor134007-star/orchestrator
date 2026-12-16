@@ -26,12 +26,16 @@ public class ProblemDetailsAdvice {
 
     @ExceptionHandler(NotFoundException.class)
     ProblemDetail handleNotFound(NotFoundException ex, HttpServletRequest request) {
-        return problem(HttpStatus.NOT_FOUND, ProblemTypes.NOT_FOUND, "Ресурс не найден", ex.getMessage(), request);
+        ProblemDetail problem = problem(ex.getStatus(), ex.getType(), ex.getTitle(), ex.getMessage(), request);
+        problem.setProperty("code", ex.getCode());
+        return problem;
     }
 
     @ExceptionHandler(ConflictException.class)
     ProblemDetail handleConflict(ConflictException ex, HttpServletRequest request) {
-        return problem(HttpStatus.CONFLICT, ProblemTypes.CONFLICT, "Конфликт состояния", ex.getMessage(), request);
+        ProblemDetail problem = problem(ex.getStatus(), ex.getType(), ex.getTitle(), ex.getMessage(), request);
+        problem.setProperty("code", ex.getCode());
+        return problem;
     }
 
     @ExceptionHandler(IdempotencyKeyReusedException.class)

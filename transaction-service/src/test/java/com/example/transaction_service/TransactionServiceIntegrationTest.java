@@ -1,6 +1,12 @@
 package com.example.transaction_service;
 
 import com.example.transaction_service.messaging.OutboxPublisher;
+import io.micrometer.core.instrument.MeterRegistry;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.StringDeserializer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -15,6 +21,7 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -30,7 +37,14 @@ import java.util.UUID;
 import com.example.transaction_service.messaging.avro.PaymentStatus;
 import com.example.transaction_service.messaging.avro.PaymentStatusUpdated;
 import io.apicurio.registry.serde.avro.AvroKafkaSerializer;
+import java.time.Duration;
 import java.util.HashMap;
+import java.util.Properties;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -109,6 +123,9 @@ class TransactionServiceIntegrationTest {
     @Autowired
     private com.example.transaction_service.service.TransferRecoveryJob transferRecoveryJob;
 
+    @Autowired
+    private MeterRegistry meterRegistry;
+
     // ------------------------------------------------------------ wallets
 
     @Test
@@ -137,7 +154,8 @@ class TransactionServiceIntegrationTest {
     void walletNotFound() throws Exception {
         mockMvc.perform(get("/api/v1/wallets/{uid}", UUID.randomUUID())
                         .header("X-User-Uid", UUID.randomUUID().toString()))
-                .andExpect(status().isNotFound());
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("WALLET_NOT_FOUND"));
     }
 
     // ------------------------------------------------------- deposit init
@@ -254,7 +272,8 @@ class TransactionServiceIntegrationTest {
                                 "walletUid", walletUid.toString(),
                                 "amount", 50,
                                 "idempotencyKey", "wd-nofunds-00000001"))))
-                .andExpect(status().isConflict());
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("INSUFFICIENT_FUNDS"));
 
         assertThat(balance(walletUid)).isEqualByComparingTo("0");
         assertThat(count("select count(*) from transactions where wallet_uid = ?", walletUid)).isZero();
@@ -279,7 +298,7 @@ class TransactionServiceIntegrationTest {
                                 "targetWalletUid", target.toString(),
                                 "amount", 100,
                                 "idempotencyKey", "tr-key-00000000001"))))
-                .andExpect(status().isOk())
+                .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.status").value("COMPLETED"))
                 .andExpect(jsonPath("$.type").value("TRANSFER"))
                 .andReturn().getResponse().getContentAsString();
@@ -306,23 +325,22 @@ class TransactionServiceIntegrationTest {
     }
 
     @Test
-    @DisplayName("recovery-джоб: сиротская TRANSFER_OUT компенсируется")
+    @DisplayName("recovery-джоб: сиротская TRANSFER_OUT компенсируется ровно один раз")
     void recoveryJobCompensatesOrphanOutLeg() throws Exception {
         UUID owner = UUID.randomUUID();
         UUID walletUid = createWallet(owner, "USD");
-        jdbc.update("update wallets set balance = 500 where uid = ?", walletUid);
         UUID groupUid = UUID.randomUUID();
+        double recoveredBefore = recoveredCount("TRANSFER_OUT");
 
-        // Сиротская OUT-нога: списали 100 + 1, парной IN нет.
+        // Сиротская PENDING-нога: списали 100 + 1, парной IN нет.
         jdbc.update("""
                 insert into transactions (uid, created_at, modified_at, user_uid, wallet_uid,
-                                          amount, type, status, fee, idempotency_key, group_uid)
-                values (?, now(), now(), ?, ?, 100, 'TRANSFER_OUT', 'COMPLETED', 1, ?, ?)
-                """, UUID.randomUUID(), owner, walletUid, "recovery-key-00000001", groupUid);
+                                          amount, type, status, fee, group_uid)
+                values (?, now(), now(), ?, ?, 100, 'TRANSFER_OUT', 'PENDING', 1, ?)
+                """, UUID.randomUUID(), owner, walletUid, groupUid);
         jdbc.update("update wallets set balance = 399 where uid = ?", walletUid);
 
         transferRecoveryJob.recover();
-
         assertThat(balance(walletUid)).isEqualByComparingTo("500"); // 399 + 100 + 1
         assertThat(string("""
                 select status from transactions
@@ -332,6 +350,11 @@ class TransactionServiceIntegrationTest {
                 select failure_reason from transactions
                 where group_uid = ? and type = 'TRANSFER_OUT'
                 """, groupUid)).contains("TRANSFER_RECOVERY");
+
+        // Повторный запуск не должен второй раз менять баланс.
+        transferRecoveryJob.recover();
+        assertThat(balance(walletUid)).isEqualByComparingTo("500");
+        assertThat(recoveredCount("TRANSFER_OUT")).isEqualTo(recoveredBefore + 1);
     }
 
     // ---------------------------------------------------------- idempotency
@@ -432,7 +455,7 @@ class TransactionServiceIntegrationTest {
     }
 
     @Test
-    @DisplayName("отмена PENDING вывода возвращает сумму с комиссией и ставит CANCELLED")
+    @DisplayName("отмена PENDING вывода возвращает сумму с комиссией, статус FAILED с причиной CANCELLED")
     void cancelWithdrawalRefunds() throws Exception {
         UUID userUid = UUID.randomUUID();
         UUID walletUid = createWallet(userUid, "USD");
@@ -444,9 +467,14 @@ class TransactionServiceIntegrationTest {
         mockMvc.perform(post("/api/v1/transactions/{id}/cancel", transactionId)
                         .header("X-User-Uid", userUid.toString()))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("CANCELLED"));
+                .andExpect(jsonPath("$.status").value("FAILED"))
+                .andExpect(jsonPath("$.failureReason").value("CANCELLED"));
 
         assertThat(balance(walletUid)).isEqualByComparingTo("200");
+        assertThat(count("""
+                select count(*) from outbox_events
+                where aggregate_id = ? and topic = 'transaction.status.changed'
+                """, transactionId)).isEqualTo(1);
     }
 
     @Test
@@ -461,7 +489,8 @@ class TransactionServiceIntegrationTest {
 
         mockMvc.perform(post("/api/v1/transactions/{id}/cancel", transactionId)
                         .header("X-User-Uid", userUid.toString()))
-                .andExpect(status().isConflict());
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("TRANSACTION_NOT_CANCELLABLE"));
     }
 
     @Test
@@ -495,6 +524,421 @@ class TransactionServiceIntegrationTest {
                 .andExpect(status().isBadRequest());
     }
 
+    @Test
+    @DisplayName("два одновременных cancel: один 200, второй 409, возврат и событие один раз")
+    void twoConcurrentCancelsRefundOnce() throws Exception {
+        UUID userUid = UUID.randomUUID();
+        UUID walletUid = createWallet(userUid, "USD");
+        jdbc.update("update wallets set balance = 200 where uid = ?", walletUid);
+        UUID transactionId = confirmWithdrawal(userUid, walletUid, 50, "cancel-race-00000001");
+        assertThat(balance(walletUid)).isEqualByComparingTo("149.50");
+
+        Callable<MvcResult> cancel = () -> mockMvc.perform(
+                        post("/api/v1/transactions/{id}/cancel", transactionId)
+                                .header("X-User-Uid", userUid.toString()))
+                .andReturn();
+        List<MvcResult> results = runConcurrently(cancel, cancel);
+
+        List<Integer> statuses = results.stream().map(r -> r.getResponse().getStatus()).sorted().toList();
+        assertThat(statuses).containsExactly(200, 409);
+        MvcResult conflict = results.stream().filter(r -> r.getResponse().getStatus() == 409).findFirst().orElseThrow();
+        assertThat(json.readTree(conflict.getResponse().getContentAsString()).get("code").asString())
+                .isEqualTo("TRANSACTION_NOT_CANCELLABLE");
+
+        assertThat(balance(walletUid)).isEqualByComparingTo("200");
+        assertThat(string("select status from transactions where uid = ?", transactionId)).isEqualTo("FAILED");
+        assertThat(string("select failure_reason from transactions where uid = ?", transactionId)).isEqualTo("CANCELLED");
+        assertThat(count("""
+                select count(*) from outbox_events
+                where aggregate_id = ? and topic = 'transaction.status.changed'
+                """, transactionId)).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("гонка cancel с SUCCESS: один терминальный исход, баланс и одно событие")
+    void cancelRacesWithSuccessFinalization() throws Exception {
+        UUID userUid = UUID.randomUUID();
+        UUID walletUid = createWallet(userUid, "USD");
+        jdbc.update("update wallets set balance = 200 where uid = ?", walletUid);
+        UUID transactionId = confirmWithdrawal(userUid, walletUid, 50, "cancel-success-race1");
+
+        Callable<MvcResult> cancel = () -> mockMvc.perform(
+                        post("/api/v1/transactions/{id}/cancel", transactionId)
+                                .header("X-User-Uid", userUid.toString()))
+                .andReturn();
+        Callable<MvcResult> success = () -> {
+            sendPaymentStatus(transactionId, PaymentStatus.SUCCESS, 50, null);
+            return null;
+        };
+        List<MvcResult> results = runConcurrently(cancel, success);
+        MvcResult cancelResult = results.get(0);
+        assertThat(cancelResult.getResponse().getStatus()).isIn(200, 409);
+
+        // Ждём, пока позднее событие SUCCESS (если отмена успела раньше) будет пропущено.
+        Thread.sleep(800);
+
+        String status = string("select status from transactions where uid = ?", transactionId);
+        String reason = string("select failure_reason from transactions where uid = ?", transactionId);
+        if ("COMPLETED".equals(status)) {
+            assertThat(balance(walletUid)).isEqualByComparingTo("149.50");
+            assertThat(cancelResult.getResponse().getStatus()).isEqualTo(409);
+        } else {
+            assertThat(status).isEqualTo("FAILED");
+            assertThat(reason).isEqualTo("CANCELLED");
+            assertThat(balance(walletUid)).isEqualByComparingTo("200");
+        }
+        assertThat(count("""
+                select count(*) from outbox_events
+                where aggregate_id = ? and topic = 'transaction.status.changed'
+                """, transactionId)).isEqualTo(1);
+    }
+
+    // ----------------------------------------------- новые проверки ревью
+
+    @Test
+    @DisplayName("повторный POST кошелька того же типа → 409 WALLET_ALREADY_EXISTS и одна запись")
+    void duplicateWalletIsConflict() throws Exception {
+        UUID userUid = UUID.randomUUID();
+        UUID typeUid = jdbc.queryForObject(
+                "select uid from wallet_types where currency_code = 'USD' limit 1", UUID.class);
+        String body = json.writeValueAsString(Map.of(
+                "walletTypeUid", typeUid.toString(), "userUid", userUid.toString()));
+
+        mockMvc.perform(post("/api/v1/wallets")
+                        .header("X-User-Uid", userUid.toString())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isCreated());
+        mockMvc.perform(post("/api/v1/wallets")
+                        .header("X-User-Uid", userUid.toString())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("WALLET_ALREADY_EXISTS"));
+
+        assertThat(count("select count(*) from wallets where user_uid = ? and wallet_type_uid = ?",
+                userUid, typeUid)).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("две одновременные попытки создать кошелёк одного типа → одна запись")
+    void concurrentWalletCreationLeavesOneRecord() throws Exception {
+        UUID userUid = UUID.randomUUID();
+        UUID typeUid = jdbc.queryForObject(
+                "select uid from wallet_types where currency_code = 'USD' limit 1", UUID.class);
+        String body = json.writeValueAsString(Map.of(
+                "walletTypeUid", typeUid.toString(), "userUid", userUid.toString()));
+
+        Callable<MvcResult> attempt = () -> mockMvc.perform(post("/api/v1/wallets")
+                        .header("X-User-Uid", userUid.toString())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andReturn();
+        List<MvcResult> results = runConcurrently(attempt, attempt);
+
+        List<Integer> statuses = results.stream().map(r -> r.getResponse().getStatus()).sorted().toList();
+        assertThat(statuses).containsExactly(201, 409);
+        MvcResult conflict = results.stream().filter(r -> r.getResponse().getStatus() == 409).findFirst().orElseThrow();
+        assertThat(json.readTree(conflict.getResponse().getContentAsString()).get("code").asString())
+                .isEqualTo("WALLET_ALREADY_EXISTS");
+        assertThat(count("select count(*) from wallets where user_uid = ? and wallet_type_uid = ?",
+                userUid, typeUid)).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("два одинаковых вывода с одним ключом: оба 201, один ID, остаток 19.20")
+    void concurrentIdenticalWithdrawalsAreIdempotent() throws Exception {
+        UUID userUid = UUID.randomUUID();
+        UUID walletUid = createWallet(userUid, "USD");
+        jdbc.update("update wallets set balance = 100 where uid = ?", walletUid);
+        String key = "wd-concurrent-000001";
+        String body = json.writeValueAsString(Map.of(
+                "walletUid", walletUid.toString(), "amount", 80, "idempotencyKey", key));
+
+        Callable<MvcResult> attempt = () -> mockMvc.perform(post("/api/v1/transactions/withdrawal/confirm")
+                        .header("X-User-Uid", userUid.toString())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andReturn();
+        List<MvcResult> results = runConcurrently(attempt, attempt);
+
+        for (MvcResult result : results) {
+            assertThat(result.getResponse().getStatus()).isEqualTo(201);
+        }
+        UUID firstId = UUID.fromString(json.readTree(
+                results.get(0).getResponse().getContentAsString()).get("transactionId").asString());
+        UUID secondId = UUID.fromString(json.readTree(
+                results.get(1).getResponse().getContentAsString()).get("transactionId").asString());
+        assertThat(secondId).isEqualTo(firstId);
+        assertThat(balance(walletUid)).isEqualByComparingTo("19.20");
+        assertThat(count("select count(*) from transactions where idempotency_key = ?", key)).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("поиск по type=TRANSFER находит ноги перевода с обеих сторон и totalItems")
+    void searchByTransferFindsBothLegs() throws Exception {
+        UUID sourceOwner = UUID.randomUUID();
+        UUID targetOwner = UUID.randomUUID();
+        UUID source = createWallet(sourceOwner, "USD");
+        UUID target = createWallet(targetOwner, "USD");
+        jdbc.update("update wallets set balance = 500 where uid = ?", source);
+
+        String response = mockMvc.perform(post("/api/v1/transactions/transfer/confirm")
+                        .header("X-User-Uid", sourceOwner.toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "walletUid", source.toString(),
+                                "targetWalletUid", target.toString(),
+                                "amount", 100,
+                                "idempotencyKey", "tr-search-00000001"))))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        UUID outLegId = UUID.fromString(json.readTree(response).get("transactionId").asString());
+        UUID inLegId = jdbc.queryForObject("""
+                select uid from transactions where group_uid = ? and type = 'TRANSFER_IN'
+                """, UUID.class, outLegId);
+
+        mockMvc.perform(get("/api/v1/transactions").param("type", "TRANSFER")
+                        .header("X-User-Uid", sourceOwner.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalItems").value(1))
+                .andExpect(jsonPath("$.items[0].transactionId").value(outLegId.toString()))
+                .andExpect(jsonPath("$.items[0].type").value("TRANSFER"));
+
+        mockMvc.perform(get("/api/v1/transactions").param("type", "TRANSFER")
+                        .header("X-User-Uid", targetOwner.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.totalItems").value(1))
+                .andExpect(jsonPath("$.items[0].transactionId").value(inLegId.toString()))
+                .andExpect(jsonPath("$.items[0].type").value("TRANSFER"));
+    }
+
+    @Test
+    @DisplayName("коды ошибок: CURRENCY_MISMATCH, RECIPIENT_NOT_FOUND, TRANSACTION_NOT_FOUND")
+    void distinctErrorCodes() throws Exception {
+        UUID owner = UUID.randomUUID();
+        UUID usd = createWallet(owner, "USD");
+        UUID eur = createWallet(owner, "EUR");
+        jdbc.update("update wallets set balance = 100 where uid = ?", usd);
+
+        mockMvc.perform(post("/api/v1/transactions/transfer/confirm")
+                        .header("X-User-Uid", owner.toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "walletUid", usd.toString(),
+                                "targetWalletUid", eur.toString(),
+                                "amount", 10,
+                                "idempotencyKey", "currency-mismatch-01"))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("CURRENCY_MISMATCH"));
+
+        mockMvc.perform(post("/api/v1/transactions/transfer/confirm")
+                        .header("X-User-Uid", owner.toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "walletUid", usd.toString(),
+                                "targetWalletUid", UUID.randomUUID().toString(),
+                                "amount", 10,
+                                "idempotencyKey", "recipient-missing-01"))))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("RECIPIENT_NOT_FOUND"));
+
+        mockMvc.perform(get("/api/v1/transactions/{id}/status", UUID.randomUUID())
+                        .header("X-User-Uid", owner.toString()))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("TRANSACTION_NOT_FOUND"));
+
+        mockMvc.perform(post("/api/v1/transactions/{id}/cancel", UUID.randomUUID())
+                        .header("X-User-Uid", owner.toString()))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.code").value("TRANSACTION_NOT_FOUND"));
+    }
+
+    @Test
+    @DisplayName("recovery-джоб: сиротская TRANSFER_IN откатывает зачисление один раз")
+    void recoveryJobCompensatesOrphanInLegOnce() throws Exception {
+        UUID targetOwner = UUID.randomUUID();
+        UUID targetWallet = createWallet(targetOwner, "USD");
+        UUID groupUid = UUID.randomUUID();
+        double recoveredBefore = recoveredCount("TRANSFER_IN");
+
+        jdbc.update("""
+                insert into transactions (uid, created_at, modified_at, user_uid, wallet_uid,
+                                          amount, type, status, fee, group_uid)
+                values (?, now(), now(), ?, ?, 100, 'TRANSFER_IN', 'PENDING', 0, ?)
+                """, UUID.randomUUID(), targetOwner, targetWallet, groupUid);
+        jdbc.update("update wallets set balance = 100 where uid = ?", targetWallet);
+
+        transferRecoveryJob.recover();
+        assertThat(balance(targetWallet)).isEqualByComparingTo("0");
+        assertThat(string("select status from transactions where group_uid = ?", groupUid)).isEqualTo("FAILED");
+        assertThat(string("select failure_reason from transactions where group_uid = ?", groupUid))
+                .contains("TRANSFER_RECOVERY");
+
+        transferRecoveryJob.recover();
+        assertThat(balance(targetWallet)).isEqualByComparingTo("0");
+        assertThat(recoveredCount("TRANSFER_IN")).isEqualTo(recoveredBefore + 1);
+    }
+
+    @Test
+    @DisplayName("recovery-джоб не трогает завершённые ноги")
+    void recoveryJobIgnoresCompletedLegs() throws Exception {
+        UUID owner = UUID.randomUUID();
+        UUID walletUid = createWallet(owner, "USD");
+        UUID groupUid = UUID.randomUUID();
+        jdbc.update("""
+                insert into transactions (uid, created_at, modified_at, user_uid, wallet_uid,
+                                          amount, type, status, fee, group_uid)
+                values (?, now(), now(), ?, ?, 100, 'TRANSFER_OUT', 'COMPLETED', 1, ?)
+                """, UUID.randomUUID(), owner, walletUid, groupUid);
+        jdbc.update("update wallets set balance = 399 where uid = ?", walletUid);
+
+        transferRecoveryJob.recover();
+        transferRecoveryJob.recover();
+
+        assertThat(balance(walletUid)).isEqualByComparingTo("399");
+        assertThat(string("select status from transactions where group_uid = ?", groupUid)).isEqualTo("COMPLETED");
+    }
+
+    @Test
+    @DisplayName("параллельный recovery компенсирует один раз")
+    void parallelRecoveryCompensatesOnce() throws Exception {
+        UUID owner = UUID.randomUUID();
+        UUID walletUid = createWallet(owner, "USD");
+        UUID groupUid = UUID.randomUUID();
+        jdbc.update("""
+                insert into transactions (uid, created_at, modified_at, user_uid, wallet_uid,
+                                          amount, type, status, fee, group_uid)
+                values (?, now(), now(), ?, ?, 100, 'TRANSFER_OUT', 'PENDING', 1, ?)
+                """, UUID.randomUUID(), owner, walletUid, groupUid);
+        jdbc.update("update wallets set balance = 399 where uid = ?", walletUid);
+        double before = recoveredCount("TRANSFER_OUT");
+
+        runConcurrently(() -> { transferRecoveryJob.recover(); return null; },
+                () -> { transferRecoveryJob.recover(); return null; });
+
+        assertThat(balance(walletUid)).isEqualByComparingTo("500");
+        assertThat(recoveredCount("TRANSFER_OUT")).isEqualTo(before + 1);
+    }
+
+    @Test
+    @DisplayName("метрики: повторная доставка duplicate и противоположный итог conflict")
+    void skippedMetricsOnRepeatAndOpposite() throws Exception {
+        UUID userUid = UUID.randomUUID();
+        UUID walletUid = createWallet(userUid, "USD");
+        UUID transactionId = confirmDeposit(userUid, walletUid, 60, "metric-key-00000001");
+        double duplicatesBefore = skippedCount("duplicate");
+        double conflictsBefore = skippedCount("conflict");
+
+        sendPaymentStatus(transactionId, PaymentStatus.SUCCESS, 60, null);
+        awaitStatus(transactionId, "COMPLETED");
+        sendPaymentStatus(transactionId, PaymentStatus.SUCCESS, 60, null);
+        awaitSkipped("duplicate", duplicatesBefore + 1);
+
+        // Противоположный итог для завершённой операции: только conflict-метрика, баланс не меняется.
+        sendPaymentStatus(transactionId, PaymentStatus.FAILED, 60, "LATE_FAILURE");
+        awaitSkipped("conflict", conflictsBefore + 1);
+
+        assertThat(balance(walletUid)).isEqualByComparingTo("60");
+        assertThat(string("select status from transactions where uid = ?", transactionId)).isEqualTo("COMPLETED");
+    }
+
+    @Test
+    @DisplayName("метрика DLT: неизвестная транзакция сразу уходит в DLT")
+    void unknownTransactionGoesToDltWithMetric() throws Exception {
+        UUID unknown = UUID.randomUUID();
+        double dltBefore = dltCount("invalid_event");
+        long started = System.currentTimeMillis();
+
+        sendPaymentStatus(unknown, PaymentStatus.SUCCESS, 10, null);
+        assertThat(awaitDltRecord(unknown.toString(), 10_000)).isTrue();
+        long elapsed = System.currentTimeMillis() - started;
+        // Неизвестная транзакция не ретраится: DLT заметно раньше паузы первой попытки (2с).
+        assertThat(elapsed).isLessThan(1900);
+        assertThat(dltCount("invalid_event")).isEqualTo(dltBefore + 1);
+    }
+
+    @Test
+    @DisplayName("gauge outbox: размер неотправленной очереди растёт после confirm")
+    void outboxUnsentGaugeReflectsQueue() throws Exception {
+        double before = meterRegistry.get("transaction.outbox.unsent").gauge().value();
+        UUID userUid = UUID.randomUUID();
+        UUID walletUid = createWallet(userUid, "USD");
+        confirmDeposit(userUid, walletUid, 10, "gauge-key-00000001");
+        double after = meterRegistry.get("transaction.outbox.unsent").gauge().value();
+        assertThat(after).isGreaterThanOrEqualTo(before + 1);
+    }
+
+    // -------------------------------------------------------------- helpers
+
+    private List<MvcResult> runConcurrently(Callable<MvcResult> first, Callable<MvcResult> second) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        Callable<MvcResult> wrappedFirst = () -> {
+            ready.countDown();
+            start.await();
+            return first.call();
+        };
+        Callable<MvcResult> wrappedSecond = () -> {
+            ready.countDown();
+            start.await();
+            return second.call();
+        };
+        try {
+            Future<MvcResult> f1 = pool.submit(wrappedFirst);
+            Future<MvcResult> f2 = pool.submit(wrappedSecond);
+            ready.await(5, TimeUnit.SECONDS);
+            start.countDown();
+            return java.util.Arrays.asList(f1.get(30, TimeUnit.SECONDS), f2.get(30, TimeUnit.SECONDS));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    private void awaitSkipped(String reason, double expected) throws Exception {
+        for (int attempt = 0; attempt < 100; attempt++) {
+            if (skippedCount(reason) >= expected) {
+                return;
+            }
+            Thread.sleep(100);
+        }
+        fail("метрика transaction.event.skipped{reason=" + reason + "} не достигла " + expected);
+    }
+
+    private double skippedCount(String reason) {
+        var counter = meterRegistry.find("transaction.event.skipped").tag("reason", reason).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private double dltCount(String reason) {
+        var counter = meterRegistry.find("transaction.event.dlt").tag("reason", reason).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private double recoveredCount(String leg) {
+        var counter = meterRegistry.find("transaction.transfer.recovered").tag("leg", leg).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    private boolean awaitDltRecord(String key, long timeoutMs) {
+        Properties props = new Properties();
+        props.put("bootstrap.servers", embeddedKafka.getBrokersAsString());
+        props.put("group.id", "dlt-test-" + UUID.randomUUID());
+        props.put("auto.offset.reset", "earliest");
+        props.put("key.deserializer", StringDeserializer.class.getName());
+        props.put("value.deserializer", ByteArrayDeserializer.class.getName());
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        try (KafkaConsumer<String, byte[]> consumer = new KafkaConsumer<>(props)) {
+            consumer.subscribe(List.of("payment.status.updated.dlt"));
+            while (System.currentTimeMillis() < deadline) {
+                ConsumerRecords<String, byte[]> records = consumer.poll(Duration.ofMillis(200));
+                for (ConsumerRecord<String, byte[]> record : records) {
+                    if (key.equals(record.key())) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     // -------------------------------------------------------------- helpers
 
     private UUID createWallet(UUID userUid, String currency) throws Exception {
@@ -521,7 +965,7 @@ class TransactionServiceIntegrationTest {
                                 "walletUid", walletUid.toString(),
                                 "amount", amount,
                                 "idempotencyKey", idempotencyKey))))
-                .andExpect(status().isOk())
+                .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andReturn().getResponse().getContentAsString();
 
@@ -536,7 +980,7 @@ class TransactionServiceIntegrationTest {
                                 "walletUid", walletUid.toString(),
                                 "amount", amount,
                                 "idempotencyKey", idempotencyKey))))
-                .andExpect(status().isOk())
+                .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.status").value("PENDING"))
                 .andReturn().getResponse().getContentAsString();
 

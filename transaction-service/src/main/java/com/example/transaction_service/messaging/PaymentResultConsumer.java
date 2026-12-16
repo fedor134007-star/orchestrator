@@ -26,7 +26,8 @@ public class PaymentResultConsumer {
         this.finalization = finalization;
     }
 
-    @KafkaListener(topics = "${app.kafka.payment-status-updated:payment.status.updated}")
+    @KafkaListener(topics = "${app.kafka.payment-status-updated:payment.status.updated}",
+            autoStartup = "${app.kafka.listener.auto-startup:true}")
     public void onMessage(PaymentStatusUpdated event) {
         log.info("Получен результат платежа {}: {}", event.getTransactionId(), event.getStatus());
         finalization.finalize(new PaymentResult(

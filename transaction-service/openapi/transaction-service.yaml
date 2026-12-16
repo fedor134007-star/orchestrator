@@ -166,8 +166,8 @@ paths:
             schema:
               $ref: '#/components/schemas/TransactionConfirmRequest'
       responses:
-        '200':
-          description: Транзакция подтверждена
+        '201':
+          description: Транзакция подтверждена (создана или возвращён идемпотентный повтор)
           content:
             application/json:
               schema:

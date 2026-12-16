@@ -1,11 +1,11 @@
 package com.example.transaction_service.service;
 
+import com.example.transaction_service.config.TransactionMetrics;
 import com.example.transaction_service.domain.PaymentType;
 import com.example.transaction_service.domain.TransactionStatus;
 import com.example.transaction_service.entity.TransactionEntity;
+import com.example.transaction_service.exception.InvalidPaymentEventException;
 import com.example.transaction_service.messaging.PaymentResult;
-import com.example.transaction_service.config.TransactionMetrics;
-import com.example.transaction_service.messaging.KafkaTopics;
 import com.example.transaction_service.repository.TransactionRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -15,13 +15,10 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.math.BigDecimal;
-import java.time.Clock;
-import java.time.Instant;
-import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.UUID;
 
-import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -32,86 +29,100 @@ import static org.mockito.Mockito.when;
 @DisplayName("PaymentFinalizationService: идемпотентная финализация")
 class PaymentFinalizationServiceTest {
 
-    private static final Clock CLOCK = Clock.fixed(Instant.parse("2025-01-01T00:00:00Z"), ZoneOffset.UTC);
-
     @Mock
     private TransactionRepository transactions;
 
     @Mock
-    private WalletService walletService;
+    private TransactionTerminalTransition transition;
 
     @Mock
     private TransactionMetrics metrics;
 
-    @Mock
-    private OutboxService outbox;
-
-    @Mock
-    private KafkaTopics topics;
-
-    private PaymentFinalizationService service;
+    private PaymentFinalizationServiceImpl service;
 
     @BeforeEach
     void setUp() {
-        service = new PaymentFinalizationServiceImpl(transactions, walletService, outbox, topics, CLOCK, metrics);
+        service = new PaymentFinalizationServiceImpl(transactions, transition, metrics);
     }
 
     @Test
-    @DisplayName("DepositCompleted зачисляет сумму и переводит операцию в COMPLETED")
-    void depositCompletedCreditsWallet() {
-        TransactionEntity transaction = transaction(PaymentType.DEPOSIT, TransactionStatus.PENDING, "100");
+    @DisplayName("SUCCESS для PENDING вызывает общий защищённый переход")
+    void depositCompletedUsesTerminalTransition() {
+        TransactionEntity transaction = transaction(PaymentType.DEPOSIT, TransactionStatus.PENDING);
         when(transactions.findForUpdate(transaction.getUid())).thenReturn(Optional.of(transaction));
 
         service.finalize(new PaymentResult(transaction.getUid(), "SUCCESS", new BigDecimal("100"), null));
 
-        verify(walletService).credit(transaction.getWalletUid(), new BigDecimal("100"));
-        assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.COMPLETED);
-        String statusTopic = topics.transactionStatusChanged();
-        verify(outbox).enqueue(org.mockito.ArgumentMatchers.eq(transaction.getUid()),
-                org.mockito.ArgumentMatchers.eq(transaction.getUserUid()),
-                org.mockito.ArgumentMatchers.eq(statusTopic),
-                org.mockito.ArgumentMatchers.any());
+        verify(transition).finalizeSuccess(transaction);
+        verify(metrics, never()).eventSkipped(any());
     }
 
     @Test
-    @DisplayName("повторное сообщение для завершённой операции ничего не меняет")
-    void repeatedMessageIsNoOp() {
-        TransactionEntity transaction = transaction(PaymentType.DEPOSIT, TransactionStatus.COMPLETED, "100");
-        when(transactions.findForUpdate(transaction.getUid())).thenReturn(Optional.of(transaction));
-
-        service.finalize(new PaymentResult(transaction.getUid(), "SUCCESS", new BigDecimal("100"), null));
-
-        verifyNoInteractions(walletService);
-        verify(transactions, never()).save(any());
-    }
-
-    @Test
-    @DisplayName("WithdrawalFailed возвращает сумму вместе с комиссией и ставит FAILED")
-    void withdrawalFailedRefunds() {
-        TransactionEntity transaction = transaction(PaymentType.WITHDRAWAL, TransactionStatus.PENDING, "50");
-        transaction.setFee(new BigDecimal("0.50"));
+    @DisplayName("FAILED для PENDING передаёт причину в общий переход")
+    void withdrawalFailedUsesTerminalTransition() {
+        TransactionEntity transaction = transaction(PaymentType.WITHDRAWAL, TransactionStatus.PENDING);
         when(transactions.findForUpdate(transaction.getUid())).thenReturn(Optional.of(transaction));
 
         service.finalize(new PaymentResult(transaction.getUid(), "FAILED", new BigDecimal("50"),
                 "INSUFFICIENT_FUNDS_EXTERNAL"));
 
-        verify(walletService).credit(transaction.getWalletUid(), new BigDecimal("50.50"));
-        String statusTopic = topics.transactionStatusChanged();
-        verify(outbox).enqueue(org.mockito.ArgumentMatchers.eq(transaction.getUid()),
-                org.mockito.ArgumentMatchers.eq(transaction.getUserUid()),
-                org.mockito.ArgumentMatchers.eq(statusTopic),
-                org.mockito.ArgumentMatchers.any());
-        assertThat(transaction.getStatus()).isEqualTo(TransactionStatus.FAILED);
-        assertThat(transaction.getFailureReason()).isEqualTo("INSUFFICIENT_FUNDS_EXTERNAL");
+        verify(transition).finalizeFailed(transaction, "INSUFFICIENT_FUNDS_EXTERNAL");
+        verify(metrics, never()).eventSkipped(any());
     }
 
-    private TransactionEntity transaction(PaymentType type, String status, String amount) {
+    @Test
+    @DisplayName("повторное сообщение с тем же итогом — duplicate, переход не вызывается")
+    void repeatedMessageIsDuplicateSkip() {
+        TransactionEntity transaction = transaction(PaymentType.DEPOSIT, TransactionStatus.COMPLETED);
+        when(transactions.findForUpdate(transaction.getUid())).thenReturn(Optional.of(transaction));
+
+        service.finalize(new PaymentResult(transaction.getUid(), "SUCCESS", new BigDecimal("100"), null));
+
+        verifyNoInteractions(transition);
+        verify(metrics).eventSkipped("duplicate");
+    }
+
+    @Test
+    @DisplayName("противоположный итог для завершённой операции — conflict")
+    void oppositeOutcomeIsConflictSkip() {
+        TransactionEntity transaction = transaction(PaymentType.DEPOSIT, TransactionStatus.COMPLETED);
+        when(transactions.findForUpdate(transaction.getUid())).thenReturn(Optional.of(transaction));
+
+        service.finalize(new PaymentResult(transaction.getUid(), "FAILED", new BigDecimal("100"), "LATE"));
+
+        verifyNoInteractions(transition);
+        verify(metrics).eventSkipped("conflict");
+    }
+
+    @Test
+    @DisplayName("неизвестная транзакция — фатальная ошибка (DLT)")
+    void unknownTransactionIsFatal() {
+        UUID id = UUID.randomUUID();
+        when(transactions.findForUpdate(id)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> service.finalize(new PaymentResult(id, "SUCCESS", BigDecimal.TEN, null)))
+                .isInstanceOf(InvalidPaymentEventException.class);
+    }
+
+    @Test
+    @DisplayName("событие для TRANSFER — фатальная ошибка (DLT)")
+    void transferEventIsFatal() {
+        TransactionEntity transaction = transaction(PaymentType.TRANSFER, TransactionStatus.COMPLETED);
+        when(transactions.findForUpdate(transaction.getUid())).thenReturn(Optional.of(transaction));
+
+        assertThatThrownBy(() -> service.finalize(
+                new PaymentResult(transaction.getUid(), "SUCCESS", BigDecimal.TEN, null)))
+                .isInstanceOf(InvalidPaymentEventException.class);
+    }
+
+    private TransactionEntity transaction(PaymentType type, String status) {
         TransactionEntity transaction = new TransactionEntity();
         transaction.setUid(UUID.randomUUID());
         transaction.setType(type);
         transaction.setStatus(status);
+        transaction.setUserUid(UUID.randomUUID());
         transaction.setWalletUid(UUID.randomUUID());
-        transaction.setAmount(new BigDecimal(amount));
+        transaction.setAmount(new BigDecimal("100"));
         return transaction;
     }
 }

@@ -4,12 +4,14 @@ import com.example.transaction_service.domain.WalletStatus;
 import com.example.transaction_service.entity.WalletEntity;
 import com.example.transaction_service.entity.WalletTypeEntity;
 import com.example.transaction_service.exception.ConflictException;
+import com.example.transaction_service.exception.ErrorCode;
 import com.example.transaction_service.exception.NotFoundException;
 import com.example.transaction_service.exception.RequestValidationException;
 import com.example.transaction_service.repository.WalletRepository;
 import com.example.transaction_service.repository.WalletTypeRepository;
 import net.example.transaction.dto.CreateWalletRequest;
 import net.example.transaction.dto.WalletResponse;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -37,10 +39,15 @@ public class WalletServiceImpl implements WalletService {
 
     public WalletResponse create(CreateWalletRequest request, UUID userUid) {
         WalletTypeEntity type = walletTypes.findById(request.getWalletTypeUid())
-                .orElseThrow(() -> new RequestValidationException(
-                        Map.of("walletTypeUid", "Тип кошелька не найден")));
+                .orElseThrow(() -> new NotFoundException(ErrorCode.WALLET_TYPE_NOT_FOUND,
+                        "Тип кошелька не найден: " + request.getWalletTypeUid()));
         if (!WalletStatus.ACTIVE.equals(type.getStatus())) {
-            throw new ConflictException("Тип кошелька неактивен: " + type.getUid());
+            throw new ConflictException(ErrorCode.WALLET_TYPE_INACTIVE,
+                    "Тип кошелька неактивен: " + type.getUid());
+        }
+        if (wallets.existsByUserUidAndWalletTypeUid(userUid, type.getUid())) {
+            throw new ConflictException(ErrorCode.WALLET_ALREADY_EXISTS,
+                    "Кошелёк этого типа уже существует: " + type.getUid());
         }
 
         WalletEntity wallet = new WalletEntity();
@@ -52,7 +59,13 @@ public class WalletServiceImpl implements WalletService {
         wallet.setStatus(WalletStatus.ACTIVE);
         wallet.setBalance(BigDecimal.ZERO);
 
-        return toResponse(wallets.save(wallet));
+        try {
+            return toResponse(wallets.saveAndFlush(wallet));
+        } catch (DataIntegrityViolationException duplicate) {
+            // Конкурентная вставка: уникальный индекс (user_uid, wallet_type_uid) не дал дубль.
+            throw new ConflictException(ErrorCode.WALLET_ALREADY_EXISTS,
+                    "Кошелёк этого типа уже существует: " + type.getUid());
+        }
     }
 
     @Transactional(readOnly = true)
@@ -85,13 +98,29 @@ public class WalletServiceImpl implements WalletService {
     @Transactional(readOnly = true)
     public WalletEntity require(UUID uid) {
         return wallets.findById(uid)
-                .orElseThrow(() -> new NotFoundException("Кошелёк не найден: " + uid));
+                .orElseThrow(() -> new NotFoundException(ErrorCode.WALLET_NOT_FOUND,
+                        "Кошелёк не найден: " + uid));
     }
 
     @Transactional(readOnly = true)
     public WalletEntity require(UUID walletUid, UUID userUid) {
         return wallets.findByUidAndUserUid(walletUid, userUid)
-                .orElseThrow(() -> new NotFoundException("Кошелёк не найден: " + walletUid));
+                .orElseThrow(() -> new NotFoundException(ErrorCode.WALLET_NOT_FOUND,
+                        "Кошелёк не найден: " + walletUid));
+    }
+
+    @Transactional(readOnly = true)
+    public WalletEntity requireRecipient(UUID walletUid) {
+        return wallets.findById(walletUid)
+                .orElseThrow(() -> new NotFoundException(ErrorCode.RECIPIENT_NOT_FOUND,
+                        "Кошелёк получателя не найден: " + walletUid));
+    }
+
+    @Transactional
+    public WalletEntity requireForUpdate(UUID walletUid, UUID userUid) {
+        return wallets.findByUidAndUserUidForUpdate(walletUid, userUid)
+                .orElseThrow(() -> new NotFoundException(ErrorCode.WALLET_NOT_FOUND,
+                        "Кошелёк не найден: " + walletUid));
     }
 
     @Transactional(readOnly = true)
@@ -99,21 +128,34 @@ public class WalletServiceImpl implements WalletService {
         WalletEntity wallet = require(walletUid);
         return walletTypes.findById(wallet.getWalletTypeUid())
                 .map(WalletTypeEntity::getCurrencyCode)
-                .orElseThrow(() -> new NotFoundException("Тип кошелька не найден: " + wallet.getWalletTypeUid()));
+                .orElseThrow(() -> new NotFoundException(ErrorCode.WALLET_TYPE_NOT_FOUND,
+                        "Тип кошелька не найден: " + wallet.getWalletTypeUid()));
     }
 
     /** Условное списание: 0 строк означает недостаток средств или неактивный кошелёк. */
     public void debit(UUID walletUid, BigDecimal amount) {
         int updated = wallets.debit(walletUid, amount, now());
         if (updated == 0) {
-            throw new ConflictException("Недостаточно средств или кошелёк неактивен: " + walletUid);
+            WalletEntity wallet = wallets.findById(walletUid)
+                    .orElseThrow(() -> new NotFoundException(ErrorCode.WALLET_NOT_FOUND,
+                            "Кошелёк не найден: " + walletUid));
+            if (!WalletStatus.ACTIVE.equals(wallet.getStatus())) {
+                throw new ConflictException(ErrorCode.WALLET_NOT_ACTIVE,
+                        "Кошелёк неактивен: " + walletUid);
+            }
+            throw new ConflictException(ErrorCode.INSUFFICIENT_FUNDS,
+                    "Недостаточно средств: " + walletUid);
         }
     }
 
     public void credit(UUID walletUid, BigDecimal amount) {
         int updated = wallets.credit(walletUid, amount, now());
         if (updated == 0) {
-            throw new ConflictException("Кошелёк не найден или неактивен: " + walletUid);
+            WalletEntity wallet = wallets.findById(walletUid)
+                    .orElseThrow(() -> new NotFoundException(ErrorCode.WALLET_NOT_FOUND,
+                            "Кошелёк не найден: " + walletUid));
+            throw new ConflictException(ErrorCode.WALLET_NOT_ACTIVE,
+                    "Кошелёк неактивен: " + walletUid);
         }
     }
 

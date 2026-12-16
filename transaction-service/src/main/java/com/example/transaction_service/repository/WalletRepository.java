@@ -1,7 +1,9 @@
 package com.example.transaction_service.repository;
 
 import com.example.transaction_service.entity.WalletEntity;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -17,6 +19,15 @@ public interface WalletRepository extends JpaRepository<WalletEntity, UUID> {
 
     /** Кошелёк владельца: чужой кошелёк возвращает пустой Optional (404 для клиента). */
     java.util.Optional<WalletEntity> findByUidAndUserUid(UUID uid, UUID userUid);
+
+    /** Есть ли уже кошелёк этого типа у пользователя. */
+    boolean existsByUserUidAndWalletTypeUid(UUID userUid, UUID walletTypeUid);
+
+    /** Блокировка кошелька владельца: сериализует confirm-операции по одному кошельку. */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select w from WalletEntity w where w.uid = :uid and w.userUid = :userUid")
+    java.util.Optional<WalletEntity> findByUidAndUserUidForUpdate(@Param("uid") UUID uid,
+                                                                  @Param("userUid") UUID userUid);
 
     /**
      * Условное списание: остаток и статус проверяются в самом UPDATE,

@@ -36,8 +36,15 @@ public class FeeConditionCalculator implements ConditionCalculator {
         return amount.multiply(rate).setScale(2, RoundingMode.HALF_UP);
     }
 
+    /**
+     * Итоговая сумма операции: для депозита комиссия удерживается из суммы
+     * (клиент получает amount - fee), для вывода/перевода — списывается сверху
+     * (amount + fee).
+     */
     @Override
     public BigDecimal total(PaymentType type, BigDecimal amount, boolean ownTransfer) {
-        return amount.add(fee(type, amount, ownTransfer)).setScale(2, RoundingMode.HALF_UP);
+        BigDecimal fee = fee(type, amount, ownTransfer);
+        BigDecimal total = type == PaymentType.DEPOSIT ? amount.subtract(fee) : amount.add(fee);
+        return total.setScale(2, RoundingMode.HALF_UP);
     }
 }
