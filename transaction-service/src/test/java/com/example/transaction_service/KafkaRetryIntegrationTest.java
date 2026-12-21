@@ -4,9 +4,14 @@ import com.example.transaction_service.messaging.avro.PaymentStatus;
 import com.example.transaction_service.messaging.avro.PaymentStatusUpdated;
 import com.example.transaction_service.service.WalletService;
 import io.apicurio.registry.serde.avro.AvroKafkaSerializer;
+import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.clients.consumer.ConsumerRecords;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.ByteArrayDeserializer;
+import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.junit.jupiter.api.DisplayName;
@@ -25,11 +30,13 @@ import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.testcontainers.containers.GenericContainer;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
@@ -158,8 +165,34 @@ class KafkaRetryIntegrationTest {
 
         assertThat(attemptTimes).hasSize(3);
         assertThat(status(transactionId)).isEqualTo("PENDING");
+
+        // Метрика — только после подтверждённой публикации; проверяем само сообщение в DLT
+        // с исходным ключом (transactionId).
+        assertThat(awaitDltRecord(transactionId.toString(), 10_000)).isTrue();
         var updated = meterRegistry.find("transaction.event.dlt").tag("reason", "retries_exhausted").counter();
         assertThat(updated == null ? 0 : updated.count()).isEqualTo(dltBefore + 1);
+    }
+
+    private boolean awaitDltRecord(String key, long timeoutMs) {
+        Properties props = new Properties();
+        props.put("bootstrap.servers", embeddedKafka.getBrokersAsString());
+        props.put("group.id", "dlt-test-" + UUID.randomUUID());
+        props.put("auto.offset.reset", "earliest");
+        props.put("key.deserializer", StringDeserializer.class.getName());
+        props.put("value.deserializer", ByteArrayDeserializer.class.getName());
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        try (KafkaConsumer<String, byte[]> consumer = new KafkaConsumer<>(props)) {
+            consumer.subscribe(List.of("payment.status.updated.dlt"));
+            while (System.currentTimeMillis() < deadline) {
+                ConsumerRecords<String, byte[]> records = consumer.poll(Duration.ofMillis(200));
+                for (ConsumerRecord<String, byte[]> record : records) {
+                    if (key.equals(record.key()) && record.value() != null && record.value().length > 0) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private String status(UUID transactionId) {

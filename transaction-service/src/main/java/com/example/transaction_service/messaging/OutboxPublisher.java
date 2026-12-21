@@ -16,6 +16,7 @@ import java.time.Clock;
 import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * Публикация outbox-событий: ретраи при ошибке, отметка {@code sent_at} после ack Kafka.
@@ -25,6 +26,9 @@ import java.util.concurrent.TimeUnit;
 public class OutboxPublisher {
 
     private static final Logger log = LoggerFactory.getLogger(OutboxPublisher.class);
+    /** Полный W3C traceparent: версия, trace-id, parent-id, flags. */
+    private static final Pattern TRACEPARENT =
+            Pattern.compile("^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$");
 
     private final OutboxEventRepository outbox;
     private final KafkaTemplate<?, ?> kafkaTemplate;
@@ -48,9 +52,12 @@ public class OutboxPublisher {
             try {
                 ProducerRecord<Object, Object> record = new ProducerRecord<>(
                         event.getTopic(), event.getAggregateId().toString(), event.getPayload());
-                if (event.getTraceContext() != null) {
+                if (event.getTraceContext() != null && TRACEPARENT.matcher(event.getTraceContext()).matches()) {
                     record.headers().add("traceparent",
                             event.getTraceContext().getBytes(StandardCharsets.UTF_8));
+                } else if (event.getTraceContext() != null) {
+                    log.warn("outbox-событие {}: некорректный traceparent, пропускаю заголовок: {}",
+                            event.getId(), event.getTraceContext());
                 }
                 @SuppressWarnings("unchecked")
                 var future = ((KafkaTemplate<Object, Object>) kafkaTemplate).send(record);

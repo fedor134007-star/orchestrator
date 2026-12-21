@@ -85,6 +85,7 @@ public class TransactionServiceImpl implements TransactionService {
     @Transactional(readOnly = true)
     public TransactionInitResponse init(String type, TransactionInitRequest request, UUID userUid) {
         PaymentType paymentType = parseType(type);
+        requireValidAmount(request.getAmount());
         WalletEntity wallet = walletService.require(request.getWalletUid(), userUid);
         boolean ownTransfer = ownTransfer(paymentType, wallet, request.getTargetWalletUid());
 
@@ -112,6 +113,7 @@ public class TransactionServiceImpl implements TransactionService {
 
     public TransactionConfirmResponse confirm(String type, TransactionConfirmRequest request, UUID userUid) {
         PaymentType paymentType = parseType(type);
+        requireValidAmount(request.getAmount());
         String idempotencyKey = requireValidIdempotencyKey(request.getIdempotencyKey());
         String requestHash = hashConfirm(paymentType, request);
 
@@ -154,6 +156,22 @@ public class TransactionServiceImpl implements TransactionService {
 
     private Optional<TransactionEntity> findByIdempotencyKey(WalletEntity wallet, String idempotencyKey) {
         return transactions.findByUserUidAndIdempotencyKey(wallet.getUserUid(), idempotencyKey);
+    }
+
+    /**
+     * Сумма только с точностью до копеек: третий знак после точки отклоняется до расчётов,
+     * иначе округление комиссии/итога способно разойтись с сохранённой суммой при возврате.
+     */
+    private void requireValidAmount(BigDecimal amount) {
+        if (amount == null) {
+            throw new RequestValidationException(Map.of("amount", "Сумма обязательна"));
+        }
+        if (amount.scale() > 2) {
+            throw new RequestValidationException(Map.of("amount", "Не более 2 знаков после запятой"));
+        }
+        if (amount.compareTo(new BigDecimal("0.01")) < 0) {
+            throw new RequestValidationException(Map.of("amount", "Минимальная сумма — 0.01"));
+        }
     }
 
     /** Ключ идемпотентности обязателен: 16–64 символа. */

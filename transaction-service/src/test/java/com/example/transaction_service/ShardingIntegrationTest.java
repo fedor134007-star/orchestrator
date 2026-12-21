@@ -149,6 +149,15 @@ class ShardingIntegrationTest {
                 """, UUID.randomUUID(), owner, wallet, amount, type, fee, UUID.fromString(groupUid));
     }
 
+    private void insertPendingOutLeg(JdbcTemplate jdbc, UUID owner, UUID wallet, UUID targetWallet,
+                                     UUID groupUid, int amount, int fee) {
+        jdbc.update("""
+                insert into transactions (uid, created_at, modified_at, user_uid, wallet_uid,
+                                          amount, type, status, fee, group_uid, target_wallet_uid)
+                values (?, now(), now(), ?, ?, ?, 'TRANSFER_OUT', 'PENDING', ?, ?, ?)
+                """, UUID.randomUUID(), owner, wallet, amount, fee, groupUid, targetWallet);
+    }
+
     @Test
     @DisplayName("данные владельца на одном шарде; ноги перевода — по одной на каждом шарде")
     void userDataOnOneShardAndTransferLegsAcrossShards() throws Exception {
@@ -217,42 +226,62 @@ class ShardingIntegrationTest {
     }
 
     @Test
-    @DisplayName("сбой после списания и после зачисления: recovery дважды, баланс не меняется дважды")
-    void recoveryAfterDebitAndAfterCreditTwice() throws Exception {
-        // Сбой после списания: на шарде источника PENDING TRANSFER_OUT, баланс уже списан.
-        UUID outOwner = userOnShard(0);
-        UUID outWallet = createWalletViaApi(outOwner, walletTypeForShard(0));
-        jdbc0().update("update wallets set balance = 399 where uid = ?", outWallet);
-        UUID groupOut = UUID.randomUUID();
-        insertPendingLeg(jdbc0(), outOwner, outWallet, "TRANSFER_OUT", groupOut.toString(), 100, 1);
+    @DisplayName("сбой после списания/зачисления: recovery дважды доводит перевод, обе ноги COMPLETED")
+    void recoveryCompletesInterruptedTransferTwice() throws Exception {
+        // Сбой после списания: у отправителя (шард 0) PENDING TRANSFER_OUT, баланс уже списан,
+        // у получателя (шард 1) ещё нет ни зачисления, ни TRANSFER_IN.
+        UUID sourceOwner = userOnShard(0);
+        UUID targetOwner = userOnShard(1);
+        UUID sourceWallet = createWalletViaApi(sourceOwner, walletTypeForShard(0));
+        UUID targetWallet = createWalletViaApi(targetOwner, walletTypeForShard(1));
+        jdbc0().update("update wallets set balance = 399 where uid = ?", sourceWallet);
+        UUID groupAfterDebit = UUID.randomUUID();
+        insertPendingOutLeg(jdbc0(), sourceOwner, sourceWallet, targetWallet, groupAfterDebit, 100, 1);
 
         transferRecoveryJob.recover();
+        transferRecoveryJob.recover();
+
+        assertThat(countOn(jdbc0(), """
+                select count(*) from transactions
+                where group_uid = ? and type = 'TRANSFER_OUT' and status = 'COMPLETED'
+                """, groupAfterDebit)).isEqualTo(1);
+        assertThat(countOn(jdbc1(), """
+                select count(*) from transactions
+                where group_uid = ? and type = 'TRANSFER_IN' and status = 'COMPLETED'
+                """, groupAfterDebit)).isEqualTo(1);
         assertThat(jdbc0().queryForObject("select balance from wallets where uid = ?",
-                BigDecimal.class, outWallet)).isEqualByComparingTo("500");
-        assertThat(jdbc0().queryForObject("select status from transactions where group_uid = ?",
-                String.class, groupOut)).isEqualTo("FAILED");
+                BigDecimal.class, sourceWallet)).isEqualByComparingTo("399");
+        assertThat(jdbc1().queryForObject("select balance from wallets where uid = ?",
+                BigDecimal.class, targetWallet)).isEqualByComparingTo("100");
+
+        // Сбой после зачисления: источник уже списан (399), получатель уже зачислен (100),
+        // TRANSFER_OUT у отправителя ещё PENDING, есть пара TRANSFER_IN (PENDING).
+        UUID sourceOwner2 = userOnShard(0);
+        UUID targetOwner2 = userOnShard(1);
+        UUID sourceWallet2 = createWalletViaApi(sourceOwner2, walletTypeForShard(0));
+        UUID targetWallet2 = createWalletViaApi(targetOwner2, walletTypeForShard(1));
+        jdbc0().update("update wallets set balance = 399 where uid = ?", sourceWallet2);
+        jdbc1().update("update wallets set balance = 100 where uid = ?", targetWallet2);
+        UUID groupAfterCredit = UUID.randomUUID();
+        insertPendingOutLeg(jdbc0(), sourceOwner2, sourceWallet2, targetWallet2, groupAfterCredit, 100, 1);
+        insertPendingLeg(jdbc1(), targetOwner2, targetWallet2, "TRANSFER_IN",
+                groupAfterCredit.toString(), 100, 0);
+
         transferRecoveryJob.recover();
+        transferRecoveryJob.recover();
+
+        assertThat(countOn(jdbc0(), """
+                select count(*) from transactions
+                where group_uid = ? and type = 'TRANSFER_OUT' and status = 'COMPLETED'
+                """, groupAfterCredit)).isEqualTo(1);
+        assertThat(countOn(jdbc1(), """
+                select count(*) from transactions
+                where group_uid = ? and type = 'TRANSFER_IN' and status = 'COMPLETED'
+                """, groupAfterCredit)).isEqualTo(1);
         assertThat(jdbc0().queryForObject("select balance from wallets where uid = ?",
-                BigDecimal.class, outWallet)).isEqualByComparingTo("500");
-        assertThat(countOn(jdbc0(), "select count(*) from transactions where group_uid = ?", groupOut)).isEqualTo(1);
-        assertThat(countOn(jdbc1(), "select count(*) from transactions where group_uid = ?", groupOut)).isZero();
-
-        // Сбой после зачисления: на шарде получателя PENDING TRANSFER_IN, баланс уже зачислен.
-        UUID inOwner = userOnShard(1);
-        UUID inWallet = createWalletViaApi(inOwner, walletTypeForShard(1));
-        jdbc1().update("update wallets set balance = 100 where uid = ?", inWallet);
-        UUID groupIn = UUID.randomUUID();
-        insertPendingLeg(jdbc1(), inOwner, inWallet, "TRANSFER_IN", groupIn.toString(), 100, 0);
-
-        transferRecoveryJob.recover();
+                BigDecimal.class, sourceWallet2)).isEqualByComparingTo("399");
+        // Зачисление однократное: повторный recovery не увеличивает баланс получателя.
         assertThat(jdbc1().queryForObject("select balance from wallets where uid = ?",
-                BigDecimal.class, inWallet)).isEqualByComparingTo("0");
-        assertThat(jdbc1().queryForObject("select status from transactions where group_uid = ?",
-                String.class, groupIn)).isEqualTo("FAILED");
-        transferRecoveryJob.recover();
-        assertThat(jdbc1().queryForObject("select balance from wallets where uid = ?",
-                BigDecimal.class, inWallet)).isEqualByComparingTo("0");
-        assertThat(countOn(jdbc1(), "select count(*) from transactions where group_uid = ?", groupIn)).isEqualTo(1);
-        assertThat(countOn(jdbc0(), "select count(*) from transactions where group_uid = ?", groupIn)).isZero();
+                BigDecimal.class, targetWallet2)).isEqualByComparingTo("100");
     }
 }

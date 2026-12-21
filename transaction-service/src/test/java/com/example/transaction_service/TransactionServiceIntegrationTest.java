@@ -2,6 +2,11 @@ package com.example.transaction_service;
 
 import com.example.transaction_service.messaging.OutboxPublisher;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.tracing.Span;
+import io.micrometer.tracing.Tracer;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.kafka.annotation.KafkaListener;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.ConsumerRecords;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
@@ -45,6 +50,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -79,7 +85,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         "logging.level.root=WARN",
         "logging.level.com.example.transaction_service=INFO"
 })
-@Import(OpenSecurityTestConfig.class)
+@Import({OpenSecurityTestConfig.class, TransactionServiceIntegrationTest.TraceCaptureConfig.class})
 @DisplayName("transaction-service: кошельки, init/confirm/status, Kafka-финализация")
 class TransactionServiceIntegrationTest {
 
@@ -125,6 +131,9 @@ class TransactionServiceIntegrationTest {
 
     @Autowired
     private MeterRegistry meterRegistry;
+
+    @Autowired
+    private Tracer tracer;
 
     // ------------------------------------------------------------ wallets
 
@@ -325,7 +334,7 @@ class TransactionServiceIntegrationTest {
     }
 
     @Test
-    @DisplayName("recovery-джоб: сиротская TRANSFER_OUT компенсируется ровно один раз")
+    @DisplayName("recovery-джоб: окончательный отказ (нет кошелька получателя) — возврат один раз")
     void recoveryJobCompensatesOrphanOutLeg() throws Exception {
         UUID owner = UUID.randomUUID();
         UUID walletUid = createWallet(owner, "USD");
@@ -593,6 +602,35 @@ class TransactionServiceIntegrationTest {
                 """, transactionId)).isEqualTo(1);
     }
 
+    @Test
+    @DisplayName("сумма с третьим знаком после точки → 400 на init и confirm, баланс не меняется")
+    void amountWithThreeDecimalsIsRejected() throws Exception {
+        UUID userUid = UUID.randomUUID();
+        UUID walletUid = createWallet(userUid, "USD");
+        jdbc.update("update wallets set balance = 100 where uid = ?", walletUid);
+
+        mockMvc.perform(post("/api/v1/transactions/withdrawal/init")
+                        .header("X-User-Uid", userUid.toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "walletUid", walletUid.toString(), "amount", new java.math.BigDecimal("1.001")))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.amount").exists());
+
+        mockMvc.perform(post("/api/v1/transactions/withdrawal/confirm")
+                        .header("X-User-Uid", userUid.toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "walletUid", walletUid.toString(),
+                                "amount", new java.math.BigDecimal("1.001"),
+                                "idempotencyKey", "scale-key-00000001"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errors.amount").exists());
+
+        assertThat(balance(walletUid)).isEqualByComparingTo("100");
+        assertThat(count("select count(*) from transactions where wallet_uid = ?", walletUid)).isZero();
+    }
+
     // ----------------------------------------------- новые проверки ревью
 
     @Test
@@ -751,13 +789,84 @@ class TransactionServiceIntegrationTest {
     }
 
     @Test
-    @DisplayName("recovery-джоб: сиротская TRANSFER_IN откатывает зачисление один раз")
-    void recoveryJobCompensatesOrphanInLegOnce() throws Exception {
+    @DisplayName("recovery-джоб: OUT PENDING без IN — доводит зачисление один раз, обе ноги COMPLETED")
+    void recoveryCompletesTransferWithoutInLeg() throws Exception {
+        UUID sourceOwner = UUID.randomUUID();
+        UUID targetOwner = UUID.randomUUID();
+        UUID sourceWallet = createWallet(sourceOwner, "USD");
+        UUID targetWallet = createWallet(targetOwner, "USD");
+        jdbc.update("update wallets set balance = 399 where uid = ?", sourceWallet);
+        UUID groupUid = UUID.randomUUID();
+        double recoveredBefore = recoveredCount("TRANSFER_OUT");
+
+        jdbc.update("""
+                insert into transactions (uid, created_at, modified_at, user_uid, wallet_uid,
+                                          amount, type, status, fee, group_uid, target_wallet_uid)
+                values (?, now(), now(), ?, ?, 100, 'TRANSFER_OUT', 'PENDING', 1, ?, ?)
+                """, UUID.randomUUID(), sourceOwner, sourceWallet, groupUid, targetWallet);
+
+        transferRecoveryJob.recover();
+
+        assertThat(balance(sourceWallet)).isEqualByComparingTo("399"); // без возврата: перевод доведён
+        assertThat(balance(targetWallet)).isEqualByComparingTo("100"); // зачисление один раз
+        assertThat(string("select status from transactions where group_uid = ? and type = 'TRANSFER_OUT'",
+                groupUid)).isEqualTo("COMPLETED");
+        assertThat(count("""
+                select count(*) from transactions
+                where group_uid = ? and type = 'TRANSFER_IN' and status = 'COMPLETED'
+                """, groupUid)).isEqualTo(1);
+
+        transferRecoveryJob.recover();
+        assertThat(balance(targetWallet)).isEqualByComparingTo("100");
+        assertThat(count("select count(*) from transactions where group_uid = ?", groupUid)).isEqualTo(2);
+        assertThat(recoveredCount("TRANSFER_OUT")).isEqualTo(recoveredBefore + 1);
+    }
+
+    @Test
+    @DisplayName("recovery-джоб: зачисление прошло, OUT PENDING — обе ноги COMPLETED, кредит один раз")
+    void recoveryCompletesPairAfterCredit() throws Exception {
+        UUID sourceOwner = UUID.randomUUID();
+        UUID targetOwner = UUID.randomUUID();
+        UUID sourceWallet = createWallet(sourceOwner, "USD");
+        UUID targetWallet = createWallet(targetOwner, "USD");
+        jdbc.update("update wallets set balance = 399 where uid = ?", sourceWallet);
+        jdbc.update("update wallets set balance = 100 where uid = ?", targetWallet);
+        UUID groupUid = UUID.randomUUID();
+
+        jdbc.update("""
+                insert into transactions (uid, created_at, modified_at, user_uid, wallet_uid,
+                                          amount, type, status, fee, group_uid, target_wallet_uid)
+                values (?, now(), now(), ?, ?, 100, 'TRANSFER_OUT', 'PENDING', 1, ?, ?)
+                """, UUID.randomUUID(), sourceOwner, sourceWallet, groupUid, targetWallet);
+        jdbc.update("""
+                insert into transactions (uid, created_at, modified_at, user_uid, wallet_uid,
+                                          amount, type, status, fee, group_uid)
+                values (?, now(), now(), ?, ?, 100, 'TRANSFER_IN', 'PENDING', 0, ?)
+                """, UUID.randomUUID(), targetOwner, targetWallet, groupUid);
+
+        transferRecoveryJob.recover();
+
+        assertThat(count("""
+                select count(*) from transactions
+                where group_uid = ? and type = 'TRANSFER_OUT' and status = 'COMPLETED'
+                """, groupUid)).isEqualTo(1);
+        assertThat(count("""
+                select count(*) from transactions
+                where group_uid = ? and type = 'TRANSFER_IN' and status = 'COMPLETED'
+                """, groupUid)).isEqualTo(1);
+        assertThat(balance(sourceWallet)).isEqualByComparingTo("399");
+        assertThat(balance(targetWallet)).isEqualByComparingTo("100");
+
+        transferRecoveryJob.recover();
+        assertThat(balance(targetWallet)).isEqualByComparingTo("100");
+    }
+
+    @Test
+    @DisplayName("recovery-джоб: TRANSFER_IN без TRANSFER_OUT не списывает деньги")
+    void recoveryDoesNotDebitOrphanInLeg() throws Exception {
         UUID targetOwner = UUID.randomUUID();
         UUID targetWallet = createWallet(targetOwner, "USD");
         UUID groupUid = UUID.randomUUID();
-        double recoveredBefore = recoveredCount("TRANSFER_IN");
-
         jdbc.update("""
                 insert into transactions (uid, created_at, modified_at, user_uid, wallet_uid,
                                           amount, type, status, fee, group_uid)
@@ -766,14 +875,9 @@ class TransactionServiceIntegrationTest {
         jdbc.update("update wallets set balance = 100 where uid = ?", targetWallet);
 
         transferRecoveryJob.recover();
-        assertThat(balance(targetWallet)).isEqualByComparingTo("0");
-        assertThat(string("select status from transactions where group_uid = ?", groupUid)).isEqualTo("FAILED");
-        assertThat(string("select failure_reason from transactions where group_uid = ?", groupUid))
-                .contains("TRANSFER_RECOVERY");
 
-        transferRecoveryJob.recover();
-        assertThat(balance(targetWallet)).isEqualByComparingTo("0");
-        assertThat(recoveredCount("TRANSFER_IN")).isEqualTo(recoveredBefore + 1);
+        assertThat(balance(targetWallet)).isEqualByComparingTo("100");
+        assertThat(string("select status from transactions where group_uid = ?", groupUid)).isEqualTo("PENDING");
     }
 
     @Test
@@ -863,6 +967,56 @@ class TransactionServiceIntegrationTest {
         confirmDeposit(userUid, walletUid, 10, "gauge-key-00000001");
         double after = meterRegistry.get("transaction.outbox.unsent").gauge().value();
         assertThat(after).isGreaterThanOrEqualTo(before + 1);
+    }
+
+    @Test
+    @DisplayName("outbox: сохраняет полный W3C traceparent и публикует его заголовком")
+    void outboxStoresFullTraceparentAndPublisherSendsHeader() throws Exception {
+        UUID userUid = UUID.randomUUID();
+        UUID walletUid = createWallet(userUid, "USD");
+        Span span = tracer.nextSpan().name("outbox-trace-test").start();
+        String traceId;
+        try (Tracer.SpanInScope ignored = tracer.withSpan(span)) {
+            traceId = span.context().traceId();
+            confirmDeposit(userUid, walletUid, 10, "trace-key-00000001");
+        } finally {
+            span.end();
+        }
+
+        UUID transactionId = jdbc.queryForObject(
+                "select uid from transactions where idempotency_key = ?", UUID.class, "trace-key-00000001");
+        String stored = string("""
+                select trace_context from outbox_events
+                where aggregate_id = ? and topic = 'deposit.requested'
+                """, transactionId);
+        // Полный W3C traceparent: версия, traceId исходной трассы, spanId (дочерний/текущий) и flags.
+        assertThat(stored).matches("00-" + traceId + "-[0-9a-f]{16}-(00|01)");
+
+        outboxPublisher.publish();
+        assertThat(awaitTraceparentHeader("deposit.requested", transactionId.toString(), 10_000))
+                .isEqualTo(stored);
+    }
+
+    @Test
+    @DisplayName("consumer продолжает трассу из traceparent: traceId и parent span сохраняются")
+    void consumerContinuesTraceFromTraceparent() throws Exception {
+        UUID transactionId = UUID.randomUUID();
+        String traceId = "0123456789abcdef0123456789abcdef";
+        String parentSpanId = "0123456789abcdef";
+        String traceparent = "00-" + traceId + "-" + parentSpanId + "-01";
+
+        sendPaymentStatus(transactionId, PaymentStatus.SUCCESS, 10, null, traceparent);
+
+        long deadline = System.currentTimeMillis() + 10_000;
+        String captured = null;
+        while (System.currentTimeMillis() < deadline) {
+            captured = TraceCaptureConfig.CAPTURED.get(transactionId.toString());
+            if (captured != null) {
+                break;
+            }
+            Thread.sleep(100);
+        }
+        assertThat(captured).isEqualTo(traceId + "|" + parentSpanId);
     }
 
     // -------------------------------------------------------------- helpers
@@ -990,6 +1144,11 @@ class TransactionServiceIntegrationTest {
     /** Отправка PaymentStatusUpdated (Avro) в общую тему, как внешний провайдер. */
     private void sendPaymentStatus(UUID transactionId, PaymentStatus status, int amount, String failureReason)
             throws Exception {
+        sendPaymentStatus(transactionId, status, amount, failureReason, null);
+    }
+
+    private void sendPaymentStatus(UUID transactionId, PaymentStatus status, int amount, String failureReason,
+                                   String traceparent) throws Exception {
         Map<String, Object> props = new HashMap<>();
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, embeddedKafka.getBrokersAsString());
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
@@ -1006,9 +1165,37 @@ class TransactionServiceIntegrationTest {
                     .setAmount(String.valueOf(amount))
                     .setFailureReason(failureReason)
                     .build();
-            producer.send(new ProducerRecord<>("payment.status.updated", transactionId.toString(), event))
-                    .get(10, TimeUnit.SECONDS);
+            ProducerRecord<String, Object> record =
+                    new ProducerRecord<>("payment.status.updated", transactionId.toString(), event);
+            if (traceparent != null) {
+                record.headers().add("traceparent",
+                        traceparent.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            producer.send(record).get(10, TimeUnit.SECONDS);
         }
+    }
+
+    private String awaitTraceparentHeader(String topic, String key, long timeoutMs) {
+        Properties props = new Properties();
+        props.put("bootstrap.servers", embeddedKafka.getBrokersAsString());
+        props.put("group.id", "trace-header-test-" + UUID.randomUUID());
+        props.put("auto.offset.reset", "earliest");
+        props.put("key.deserializer", StringDeserializer.class.getName());
+        props.put("value.deserializer", StringDeserializer.class.getName());
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        try (KafkaConsumer<String, String> consumer = new KafkaConsumer<>(props)) {
+            consumer.subscribe(List.of(topic));
+            while (System.currentTimeMillis() < deadline) {
+                ConsumerRecords<String, String> records = consumer.poll(Duration.ofMillis(200));
+                for (ConsumerRecord<String, String> record : records) {
+                    if (key.equals(record.key()) && record.headers().lastHeader("traceparent") != null) {
+                        return new String(record.headers().lastHeader("traceparent").value(),
+                                java.nio.charset.StandardCharsets.UTF_8);
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private void awaitStatus(UUID transactionId, String expected) throws Exception {
@@ -1033,5 +1220,35 @@ class TransactionServiceIntegrationTest {
     private long count(String sql, Object... args) {
         Long value = jdbc.queryForObject(sql, Long.class, args);
         return value == null ? 0 : value;
+    }
+
+    @TestConfiguration
+    static class TraceCaptureConfig {
+
+        static final Map<String, String> CAPTURED = new ConcurrentHashMap<>();
+
+        @Bean
+        TraceCaptureListener traceCaptureListener(Tracer tracer) {
+            return new TraceCaptureListener(tracer);
+        }
+    }
+
+    static class TraceCaptureListener {
+
+        private final Tracer tracer;
+
+        TraceCaptureListener(Tracer tracer) {
+            this.tracer = tracer;
+        }
+
+        @KafkaListener(topics = "payment.status.updated", groupId = "trace-capture-test",
+                autoStartup = "${app.kafka.listener.auto-startup:true}")
+        public void on(PaymentStatusUpdated event) {
+            Span span = tracer.currentSpan();
+            if (span != null && span.context() != null) {
+                TraceCaptureConfig.CAPTURED.put(event.getTransactionId().toString(),
+                        span.context().traceId() + "|" + span.context().parentId());
+            }
+        }
     }
 }

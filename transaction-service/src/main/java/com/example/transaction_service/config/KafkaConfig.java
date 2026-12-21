@@ -99,8 +99,10 @@ public class KafkaConfig {
                 (KafkaOperations<Object, Object>) dltKafkaTemplate,
                 (record, ex) -> new TopicPartition(record.topic() + ".dlt", record.partition()));
         DefaultErrorHandler handler = new DefaultErrorHandler((record, ex) -> {
-            metrics.dltPublished(isInvalidEvent(ex) ? "invalid_event" : "retries_exhausted");
+            // Счётчик — только после подтверждённой отправки в DLT: если публикация упадёт,
+            // recoverer.accept бросит исключение и метрика не увеличится.
             recoverer.accept(record, ex);
+            metrics.dltPublished(isInvalidEvent(ex) ? "invalid_event" : "retries_exhausted");
         }, new GrowingBackOff(2000L, 4000L));
         handler.addNotRetryableExceptions(InvalidPaymentEventException.class);
         return handler;

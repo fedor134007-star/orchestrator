@@ -10,7 +10,14 @@ import org.springframework.context.annotation.Configuration;
 import javax.sql.DataSource;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.UUID;
 
 /**
  * Шардирование через Apache ShardingSphere JDBC.
@@ -37,8 +44,7 @@ public class ShardingConfig {
             @Value("${app.shards.password:postgres}") String password,
             @Value("${spring.flyway.locations:classpath:db/migration}") String locations) {
 
-        migrate(url0, username, password, locations);
-        migrate(url1, username, password, locations);
+        migrateShards(url0, url1, username, password, locations);
 
         String yaml = """
                 dataSources:
@@ -107,11 +113,63 @@ public class ShardingConfig {
         }
     }
 
+    /**
+     * Накатывает миграции на каждый шард, затем чинит межшардовые ссылки, затронутые
+     * дедупликацией кошельков: V006 пишет пары old_uid → keep_uid в wallet_dedup_map
+     * на своём шарде, а после миграции всех шардов эти пары применяются к ссылкам
+     * transactions.target_wallet_uid / wallet_uid на КАЖДОМ шарде. Без этого
+     * TRANSFER_OUT у отправителя на другом шарде остался бы с UUID удалённого дубля.
+     */
+    static void migrateShards(String url0, String url1, String username, String password, String locations) {
+        migrate(url0, username, password, locations);
+        migrate(url1, username, password, locations);
+        reconcileWalletReferences(url0, url1, username, password);
+    }
+
     private static void migrate(String url, String username, String password, String locations) {
         Flyway.configure()
                 .dataSource(url, username, password)
                 .locations(locations)
                 .load()
                 .migrate();
+    }
+
+    private static void reconcileWalletReferences(String url0, String url1, String username, String password) {
+        Map<UUID, UUID> mapping = new LinkedHashMap<>();
+        for (String url : new String[]{url0, url1}) {
+            try (Connection connection = DriverManager.getConnection(url, username, password);
+                 PreparedStatement statement = connection.prepareStatement(
+                         "select old_uid, keep_uid from wallet_dedup_map");
+                 ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    mapping.put(resultSet.getObject(1, UUID.class), resultSet.getObject(2, UUID.class));
+                }
+            } catch (SQLException ex) {
+                throw new IllegalStateException("Не удалось прочитать wallet_dedup_map шарда " + url, ex);
+            }
+        }
+        if (mapping.isEmpty()) {
+            return;
+        }
+        for (String url : new String[]{url0, url1}) {
+            try (Connection connection = DriverManager.getConnection(url, username, password)) {
+                for (Map.Entry<UUID, UUID> entry : mapping.entrySet()) {
+                    rewriteReferences(connection, "target_wallet_uid", entry.getKey(), entry.getValue());
+                    rewriteReferences(connection, "wallet_uid", entry.getKey(), entry.getValue());
+                }
+            } catch (SQLException ex) {
+                throw new IllegalStateException("Не удалось поправить ссылки на кошельки шарда " + url, ex);
+            }
+        }
+    }
+
+    private static void rewriteReferences(Connection connection, String column, UUID oldUid, UUID keepUid)
+            throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "update transactions set " + column + " = ? where " + column + " = ?")) {
+            statement.setObject(1, keepUid);
+            statement.setObject(2, oldUid);
+            statement.executeUpdate();
+        }
     }
 }

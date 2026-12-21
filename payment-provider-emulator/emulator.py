@@ -70,7 +70,15 @@ print(f"payment-provider-emulator started: delay={DELAY}s, "
       f"fail_withdrawal={FAIL_WITHDRAWAL}, globalId={GLOBAL_ID}", flush=True)
 
 
-def send_status(transaction_id, status, amount, failure_reason=None):
+def traceparent_from(message):
+    """W3C traceparent из заголовка входного сообщения (для продолжения трассы)."""
+    for name, value in (message.headers() or []):
+        if name == "traceparent" and value:
+            return value.decode("utf-8") if isinstance(value, bytes) else value
+    return None
+
+
+def send_status(transaction_id, status, amount, failure_reason=None, traceparent=None):
     """PaymentStatusUpdated в общую тему payment.status.updated (Avro, globalId)."""
     value = {
         "transactionId": transaction_id,
@@ -81,7 +89,8 @@ def send_status(transaction_id, status, amount, failure_reason=None):
     buffer = BytesIO()
     schemaless_writer(buffer, PARSED_SCHEMA, value)
     payload = b"\x00" + GLOBAL_ID.to_bytes(8, "big") + buffer.getvalue()
-    producer.produce(RESULT_TOPIC, payload)
+    headers = [("traceparent", traceparent.encode("utf-8"))] if traceparent else None
+    producer.produce(RESULT_TOPIC, payload, headers=headers)
     producer.flush()
 
 
@@ -102,16 +111,17 @@ while True:
     topic = message.topic()
     transaction_id = event.get("transactionId")
     amount = event.get("amount")
+    traceparent = traceparent_from(message)
     print(f"received {topic}: {transaction_id}, amount={amount}", flush=True)
 
     # Имитация внешней обработки платежа — видимая задержка.
     time.sleep(DELAY)
 
     if topic == "deposit.requested":
-        send_status(transaction_id, "SUCCESS", amount)
+        send_status(transaction_id, "SUCCESS", amount, traceparent=traceparent)
     elif FAIL_WITHDRAWAL:
-        send_status(transaction_id, "FAILED", amount, "INSUFFICIENT_FUNDS_EXTERNAL")
+        send_status(transaction_id, "FAILED", amount, "INSUFFICIENT_FUNDS_EXTERNAL", traceparent=traceparent)
     else:
-        send_status(transaction_id, "SUCCESS", amount)
+        send_status(transaction_id, "SUCCESS", amount, traceparent=traceparent)
 
     print(f"sent PaymentStatusUpdated for {transaction_id}", flush=True)
