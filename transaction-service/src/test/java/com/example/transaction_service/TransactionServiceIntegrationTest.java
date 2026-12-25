@@ -631,6 +631,83 @@ class TransactionServiceIntegrationTest {
         assertThat(count("select count(*) from transactions where wallet_uid = ?", walletUid)).isZero();
     }
 
+    @Test
+    @DisplayName("recovery: неактивный получатель — окончательный отказ, возврат с комиссией один раз")
+    void recoveryRefundsOnceWhenTargetWalletInactive() throws Exception {
+        UUID sourceOwner = UUID.randomUUID();
+        UUID targetOwner = UUID.randomUUID();
+        UUID sourceWallet = createWallet(sourceOwner, "USD");
+        UUID targetWallet = createWallet(targetOwner, "USD");
+        jdbc.update("update wallets set balance = 399 where uid = ?", sourceWallet);
+        jdbc.update("update wallets set status = 'ARCHIVED' where uid = ?", targetWallet);
+        UUID groupUid = UUID.randomUUID();
+
+        jdbc.update("""
+                insert into transactions (uid, created_at, modified_at, user_uid, wallet_uid,
+                                          amount, type, status, fee, group_uid, target_wallet_uid)
+                values (?, now(), now(), ?, ?, 100, 'TRANSFER_OUT', 'PENDING', 1, ?, ?)
+                """, UUID.randomUUID(), sourceOwner, sourceWallet, groupUid, targetWallet);
+        double before = recoveredCount("TRANSFER_OUT");
+
+        transferRecoveryJob.recover();
+        assertThat(balance(sourceWallet)).isEqualByComparingTo("500"); // 399 + 100 + 1
+        assertThat(string("select status from transactions where group_uid = ?", groupUid)).isEqualTo("FAILED");
+        assertThat(string("select failure_reason from transactions where group_uid = ?", groupUid))
+                .contains("неактивен");
+        assertThat(count("""
+                select count(*) from transactions where group_uid = ? and type = 'TRANSFER_IN'
+                """, groupUid)).isZero();
+
+        // Второй запуск не должен вернуть деньги повторно.
+        transferRecoveryJob.recover();
+        assertThat(balance(sourceWallet)).isEqualByComparingTo("500");
+        assertThat(count("select count(*) from transactions where group_uid = ?", groupUid)).isEqualTo(1);
+        assertThat(recoveredCount("TRANSFER_OUT")).isEqualTo(before + 1);
+    }
+
+    @Test
+    @DisplayName("paymentMethodId входит в хэш и сохраняется; другой способ с тем же ключом → 409")
+    void paymentMethodIdIsPartOfIdempotency() throws Exception {
+        UUID userUid = UUID.randomUUID();
+        UUID walletUid = createWallet(userUid, "USD");
+        jdbc.update("update wallets set balance = 200 where uid = ?", walletUid);
+        String key = "pm-key-0000000001";
+
+        String response = mockMvc.perform(post("/api/v1/transactions/withdrawal/confirm")
+                        .header("X-User-Uid", userUid.toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "walletUid", walletUid.toString(),
+                                "amount", 50,
+                                "idempotencyKey", key,
+                                "paymentMethodId", 1))))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        UUID transactionId = UUID.fromString(json.readTree(response).get("transactionId").asString());
+
+        assertThat(jdbc.queryForObject("select payment_method_id from transactions where uid = ?",
+                Long.class, transactionId)).isEqualTo(1L);
+        String payload = string("""
+                select payload from outbox_events where aggregate_id = ? and topic = 'withdrawal.requested'
+                """, transactionId);
+        assertThat(payload).contains("\"destination\":\"paymentMethod:1\"");
+        assertThat(balance(walletUid)).isEqualByComparingTo("149.50");
+
+        mockMvc.perform(post("/api/v1/transactions/withdrawal/confirm")
+                        .header("X-User-Uid", userUid.toString())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "walletUid", walletUid.toString(),
+                                "amount", 50,
+                                "idempotencyKey", key,
+                                "paymentMethodId", 2))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("IDEMPOTENCY_KEY_REUSED"));
+
+        assertThat(count("select count(*) from transactions where idempotency_key = ?", key)).isEqualTo(1);
+        assertThat(balance(walletUid)).isEqualByComparingTo("149.50");
+    }
+
     // ----------------------------------------------- новые проверки ревью
 
     @Test

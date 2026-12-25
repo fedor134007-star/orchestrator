@@ -62,7 +62,7 @@ class TransactionTerminalTransitionTest {
 
         transition.finalizeSuccess(tx);
 
-        verify(walletService).credit(tx.getWalletUid(), new BigDecimal("99.00"));
+        verify(walletService).credit(tx.getWalletUid(), tx.getUserUid(), new BigDecimal("99.00"));
         assertThat(tx.getStatus()).isEqualTo(TransactionStatus.COMPLETED);
         verifySingleStatusEvent(tx);
     }
@@ -74,7 +74,7 @@ class TransactionTerminalTransitionTest {
 
         transition.finalizeSuccess(tx);
 
-        verify(walletService).credit(tx.getWalletUid(), new BigDecimal("100"));
+        verify(walletService).credit(tx.getWalletUid(), tx.getUserUid(), new BigDecimal("100"));
         assertThat(tx.getStatus()).isEqualTo(TransactionStatus.COMPLETED);
     }
 
@@ -85,7 +85,7 @@ class TransactionTerminalTransitionTest {
 
         transition.finalizeFailed(tx, "INSUFFICIENT_FUNDS_EXTERNAL");
 
-        verify(walletService).credit(tx.getWalletUid(), new BigDecimal("50.50"));
+        verify(walletService).credit(tx.getWalletUid(), tx.getUserUid(), new BigDecimal("50.50"));
         assertThat(tx.getStatus()).isEqualTo(TransactionStatus.FAILED);
         assertThat(tx.getFailureReason()).isEqualTo("INSUFFICIENT_FUNDS_EXTERNAL");
         verifySingleStatusEvent(tx);
@@ -109,7 +109,7 @@ class TransactionTerminalTransitionTest {
 
         transition.cancel(tx);
 
-        verify(walletService).credit(tx.getWalletUid(), new BigDecimal("50.50"));
+        verify(walletService).credit(tx.getWalletUid(), tx.getUserUid(), new BigDecimal("50.50"));
         assertThat(tx.getStatus()).isEqualTo(TransactionStatus.FAILED);
         assertThat(tx.getFailureReason()).isEqualTo("CANCELLED");
         verifySingleStatusEvent(tx);

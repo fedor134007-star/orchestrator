@@ -99,25 +99,25 @@ class TransferRecoveryJobTest {
 
         // Временный сбой БД при зачислении.
         doThrow(new DataAccessResourceFailureException("temporary db outage"))
-                .when(walletService).credit(targetWallet, new BigDecimal("100"));
+                .when(walletService).credit(targetWallet, targetUser, new BigDecimal("100"));
 
         job.recover();
 
         assertThat(out.getStatus()).isEqualTo(TransactionStatus.PENDING);
-        verify(walletService, never()).credit(eq(sourceWallet), any());
+        verify(walletService, never()).credit(eq(sourceWallet), any(), any());
         verify(transactions, never()).save(out);
 
         // Следующий запуск: зачисление прошло один раз, обе ноги завершены без возврата.
-        doAnswer(invocation -> null).when(walletService).credit(targetWallet, new BigDecimal("100"));
+        doAnswer(invocation -> null).when(walletService).credit(targetWallet, targetUser, new BigDecimal("100"));
         job.recover();
 
         assertThat(out.getStatus()).isEqualTo(TransactionStatus.COMPLETED);
-        verify(walletService, times(2)).credit(targetWallet, new BigDecimal("100"));
-        verify(walletService, never()).credit(eq(sourceWallet), any());
+        verify(walletService, times(2)).credit(targetWallet, targetUser, new BigDecimal("100"));
+        verify(walletService, never()).credit(eq(sourceWallet), any(), any());
         verify(transactions).saveAndFlush(any(TransactionEntity.class));
 
         // Повторный запуск после успеха больше не трогает ни баланс, ни транзакции.
         job.recover();
-        verify(walletService, times(2)).credit(targetWallet, new BigDecimal("100"));
+        verify(walletService, times(2)).credit(targetWallet, targetUser, new BigDecimal("100"));
     }
 }

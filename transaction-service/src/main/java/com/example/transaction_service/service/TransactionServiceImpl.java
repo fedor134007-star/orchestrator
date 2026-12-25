@@ -197,7 +197,8 @@ public class TransactionServiceImpl implements TransactionService {
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             String canonical = paymentType.name() + "|" + request.getWalletUid() + "|"
-                    + request.getAmount() + "|" + request.getTargetWalletUid();
+                    + request.getAmount() + "|" + request.getTargetWalletUid() + "|"
+                    + request.getPaymentMethodId();
             byte[] hash = digest.digest(canonical.getBytes(StandardCharsets.UTF_8));
             return HexFormat.of().formatHex(hash);
         } catch (NoSuchAlgorithmException ex) {
@@ -220,6 +221,7 @@ public class TransactionServiceImpl implements TransactionService {
             case DEPOSIT -> {
                 TransactionEntity tx = newTransaction(transactionId, wallet, amount, fee, paymentType,
                         TransactionStatus.PENDING, now);
+                tx.setPaymentMethodId(request.getPaymentMethodId());
                 tx.setIdempotencyKey(idempotencyKey);
                 tx.setRequestHash(requestHash);
                 transactions.saveAndFlush(tx);
@@ -228,9 +230,10 @@ public class TransactionServiceImpl implements TransactionService {
                 yield tx;
             }
             case WITHDRAWAL -> {
-                walletService.debit(wallet.getUid(), total);
+                walletService.debit(wallet.getUid(), wallet.getUserUid(), total);
                 TransactionEntity tx = newTransaction(transactionId, wallet, amount, fee, paymentType,
                         TransactionStatus.PENDING, now);
+                tx.setPaymentMethodId(request.getPaymentMethodId());
                 tx.setIdempotencyKey(idempotencyKey);
                 tx.setRequestHash(requestHash);
                 transactions.saveAndFlush(tx);
@@ -253,8 +256,8 @@ public class TransactionServiceImpl implements TransactionService {
                     throw new ConflictException(ErrorCode.CURRENCY_MISMATCH, "Валюты кошельков не совпадают");
                 }
 
-                walletService.debit(wallet.getUid(), total);
-                walletService.credit(target.getUid(), amount);
+                walletService.debit(wallet.getUid(), wallet.getUserUid(), total);
+                walletService.credit(target.getUid(), target.getUserUid(), amount);
 
                 // Перевод разбит на две ноги; создаём их PENDING и завершаем после
                 // успешных списания/зачисления — незавершённые ноги подхватит recovery.
@@ -262,6 +265,7 @@ public class TransactionServiceImpl implements TransactionService {
                         PaymentType.TRANSFER_OUT, TransactionStatus.PENDING, now);
                 outLeg.setTargetWalletUid(target.getUid());
                 outLeg.setGroupUid(transactionId);
+                outLeg.setPaymentMethodId(request.getPaymentMethodId());
                 outLeg.setIdempotencyKey(idempotencyKey);
                 outLeg.setRequestHash(requestHash);
                 transactions.saveAndFlush(outLeg);

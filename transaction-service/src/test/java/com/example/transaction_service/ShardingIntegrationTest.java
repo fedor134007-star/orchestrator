@@ -14,13 +14,19 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.testcontainers.postgresql.PostgreSQLContainer;
+import com.example.transaction_service.exception.NotFoundException;
+import com.example.transaction_service.service.WalletService;
 import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -74,6 +80,9 @@ class ShardingIntegrationTest {
     @Autowired
     private com.example.transaction_service.service.TransferRecoveryJob transferRecoveryJob;
 
+    @Autowired
+    private WalletService walletService;
+
     private JdbcTemplate shard0;
     private JdbcTemplate shard1;
 
@@ -110,17 +119,50 @@ class ShardingIntegrationTest {
         return uid;
     }
 
-    /** Тип кошелька, который маршрутизируется именно на нужный шард. */
-    private UUID walletTypeForShard(int shard) {
-        UUID uid = UUID.randomUUID();
-        while (Math.abs(uid.hashCode()) % 2 != shard) {
-            uid = UUID.randomUUID();
+    private record SeededWalletType(UUID uid, String currencyCode) {
+    }
+
+    /** Штатный справочник через API (broadcast-таблица, одинаковый на обоих шардах). */
+    private List<SeededWalletType> walletTypesFromApi() throws Exception {
+        String body = mockMvc.perform(get("/api/v1/wallet-types")
+                        .header("X-User-Uid", UUID.randomUUID().toString()))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        var items = json.readTree(body).get("items");
+        List<SeededWalletType> result = new ArrayList<>();
+        for (int i = 0; i < items.size(); i++) {
+            var item = items.get(i);
+            result.add(new SeededWalletType(
+                    UUID.fromString(item.get("uid").asString()),
+                    item.get("currencyCode").asString()));
         }
-        jdbcForShard(shard).update("""
-                insert into wallet_types (uid, name, currency_code, status)
-                values (?, 'TEST-USD', 'USD', 'ACTIVE')
-                """, uid);
-        return uid;
+        return result;
+    }
+
+    private UUID usdTypeUid() throws Exception {
+        return walletTypesFromApi().stream()
+                .filter(t -> "USD".equals(t.currencyCode()))
+                .findFirst()
+                .orElseThrow()
+                .uid();
+    }
+
+    @Test
+    @DisplayName("штатный справочник: один тип на валюту; кошелёк создаётся по каждому типу")
+    void createsWalletForEverySeededType() throws Exception {
+        List<SeededWalletType> types = walletTypesFromApi();
+        assertThat(types).extracting(SeededWalletType::currencyCode)
+                .containsExactlyInAnyOrder("USD", "EUR", "RUB");
+
+        UUID owner = userOnShard(0);
+        for (SeededWalletType type : types) {
+            createWalletViaApi(owner, type.uid());
+        }
+
+        assertThat(countOn(jdbc0(), "select count(*) from wallets where user_uid = ?", owner)).isEqualTo(3);
+        assertThat(countOn(jdbc1(), "select count(*) from wallets where user_uid = ?", owner)).isZero();
+        // Broadcast: GET не дублирует типы из двух шардов.
+        assertThat(walletTypesFromApi()).hasSize(3);
     }
 
     private UUID createWalletViaApi(UUID owner, UUID walletTypeUid) throws Exception {
@@ -159,12 +201,39 @@ class ShardingIntegrationTest {
     }
 
     @Test
+    @DisplayName("debit/credit маршрутизируются по владельцу: чужой userUid не меняет баланс")
+    void debitAndCreditUseOwnerForRouting() throws Exception {
+        UUID owner = userOnShard(0);
+        UUID other = userOnShard(1);
+        UUID wallet = createWalletViaApi(owner, usdTypeUid());
+        jdbc0().update("update wallets set balance = 200 where uid = ?", wallet);
+
+        assertThatThrownBy(() -> walletService.debit(wallet, other, new BigDecimal("10")))
+                .isInstanceOf(NotFoundException.class);
+        assertThat(jdbc0().queryForObject("select balance from wallets where uid = ?",
+                BigDecimal.class, wallet)).isEqualByComparingTo("200");
+
+        walletService.debit(wallet, owner, new BigDecimal("10"));
+        assertThat(jdbc0().queryForObject("select balance from wallets where uid = ?",
+                BigDecimal.class, wallet)).isEqualByComparingTo("190");
+
+        walletService.credit(wallet, owner, new BigDecimal("5"));
+        assertThat(jdbc0().queryForObject("select balance from wallets where uid = ?",
+                BigDecimal.class, wallet)).isEqualByComparingTo("195");
+
+        assertThatThrownBy(() -> walletService.credit(wallet, other, BigDecimal.ONE))
+                .isInstanceOf(NotFoundException.class);
+        assertThat(jdbc0().queryForObject("select balance from wallets where uid = ?",
+                BigDecimal.class, wallet)).isEqualByComparingTo("195");
+    }
+
+    @Test
     @DisplayName("данные владельца на одном шарде; ноги перевода — по одной на каждом шарде")
     void userDataOnOneShardAndTransferLegsAcrossShards() throws Exception {
         UUID ownerA = userOnShard(0);
         UUID ownerB = userOnShard(1);
-        UUID typeA = walletTypeForShard(0);
-        UUID typeB = walletTypeForShard(1);
+        UUID typeA = usdTypeUid();
+        UUID typeB = usdTypeUid();
         UUID walletA = createWalletViaApi(ownerA, typeA);
         UUID walletB = createWalletViaApi(ownerB, typeB);
 
@@ -232,8 +301,8 @@ class ShardingIntegrationTest {
         // у получателя (шард 1) ещё нет ни зачисления, ни TRANSFER_IN.
         UUID sourceOwner = userOnShard(0);
         UUID targetOwner = userOnShard(1);
-        UUID sourceWallet = createWalletViaApi(sourceOwner, walletTypeForShard(0));
-        UUID targetWallet = createWalletViaApi(targetOwner, walletTypeForShard(1));
+        UUID sourceWallet = createWalletViaApi(sourceOwner, usdTypeUid());
+        UUID targetWallet = createWalletViaApi(targetOwner, usdTypeUid());
         jdbc0().update("update wallets set balance = 399 where uid = ?", sourceWallet);
         UUID groupAfterDebit = UUID.randomUUID();
         insertPendingOutLeg(jdbc0(), sourceOwner, sourceWallet, targetWallet, groupAfterDebit, 100, 1);
@@ -258,8 +327,8 @@ class ShardingIntegrationTest {
         // TRANSFER_OUT у отправителя ещё PENDING, есть пара TRANSFER_IN (PENDING).
         UUID sourceOwner2 = userOnShard(0);
         UUID targetOwner2 = userOnShard(1);
-        UUID sourceWallet2 = createWalletViaApi(sourceOwner2, walletTypeForShard(0));
-        UUID targetWallet2 = createWalletViaApi(targetOwner2, walletTypeForShard(1));
+        UUID sourceWallet2 = createWalletViaApi(sourceOwner2, usdTypeUid());
+        UUID targetWallet2 = createWalletViaApi(targetOwner2, usdTypeUid());
         jdbc0().update("update wallets set balance = 399 where uid = ?", sourceWallet2);
         jdbc1().update("update wallets set balance = 100 where uid = ?", targetWallet2);
         UUID groupAfterCredit = UUID.randomUUID();

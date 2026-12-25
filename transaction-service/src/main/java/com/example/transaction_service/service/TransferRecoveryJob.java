@@ -4,9 +4,8 @@ import com.example.transaction_service.config.TransactionMetrics;
 import com.example.transaction_service.domain.PaymentType;
 import com.example.transaction_service.domain.TransactionStatus;
 import com.example.transaction_service.entity.TransactionEntity;
+import com.example.transaction_service.domain.WalletStatus;
 import com.example.transaction_service.entity.WalletEntity;
-import com.example.transaction_service.exception.ConflictException;
-import com.example.transaction_service.exception.ErrorCode;
 import com.example.transaction_service.exception.NotFoundException;
 import com.example.transaction_service.repository.TransactionRepository;
 import org.slf4j.Logger;
@@ -126,16 +125,14 @@ public class TransferRecoveryJob {
             return;
         }
 
-        try {
-            walletService.credit(target.getUid(), outLeg.getAmount());
-        } catch (ConflictException conflict) {
-            // Неактивный/непригодный кошелёк получателя — окончательный отказ, возвращаем источнику.
-            if (conflict.getErrorCode() == ErrorCode.WALLET_NOT_ACTIVE) {
-                refundOutLeg(outLeg, "TRANSFER_RECOVERY: кошелёк получателя неактивен");
-                return;
-            }
-            throw conflict;
+        // Неактивный кошелёк нельзя зачислить. Проверяем ДО credit(): его ConflictException
+        // пометил бы общую транзакцию rollback-only, и возврат/FAILED откатились бы.
+        if (!WalletStatus.ACTIVE.equals(target.getStatus())) {
+            refundOutLeg(outLeg, "TRANSFER_RECOVERY: кошелёк получателя неактивен");
+            return;
         }
+
+        walletService.credit(target.getUid(), target.getUserUid(), outLeg.getAmount());
 
         OffsetDateTime now = OffsetDateTime.now(clock);
         TransactionEntity inLeg = new TransactionEntity();
@@ -192,7 +189,8 @@ public class TransferRecoveryJob {
     private void refundOutLeg(TransactionEntity outLeg, String reason) {
         log.error("TRANSFER_RECOVERY: окончательный отказ по {} — возврат источнику: {}",
                 outLeg.getUid(), reason);
-        walletService.credit(outLeg.getWalletUid(), outLeg.getAmount().add(fee(outLeg)));
+        walletService.credit(outLeg.getWalletUid(), outLeg.getUserUid(),
+                outLeg.getAmount().add(fee(outLeg)));
         outLeg.setStatus(TransactionStatus.FAILED);
         outLeg.setFailureReason(reason);
         outLeg.setModifiedAt(OffsetDateTime.now(clock));

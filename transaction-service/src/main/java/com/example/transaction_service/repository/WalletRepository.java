@@ -41,10 +41,12 @@ public interface WalletRepository extends JpaRepository<WalletEntity, UUID> {
                set w.balance = w.balance - :amount,
                    w.modifiedAt = :now
              where w.uid = :uid
+               and w.userUid = :userUid
                and w.status = 'ACTIVE'
                and w.balance >= :amount
             """)
     int debit(@Param("uid") UUID uid,
+              @Param("userUid") UUID userUid,
               @Param("amount") BigDecimal amount,
               @Param("now") OffsetDateTime now);
 
@@ -54,9 +56,11 @@ public interface WalletRepository extends JpaRepository<WalletEntity, UUID> {
                set w.balance = w.balance + :amount,
                    w.modifiedAt = :now
              where w.uid = :uid
+               and w.userUid = :userUid
                and w.status = 'ACTIVE'
             """)
     int credit(@Param("uid") UUID uid,
+               @Param("userUid") UUID userUid,
                @Param("amount") BigDecimal amount,
                @Param("now") OffsetDateTime now);
 }

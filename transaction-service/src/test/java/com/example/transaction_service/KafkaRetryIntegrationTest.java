@@ -107,7 +107,7 @@ class KafkaRetryIntegrationTest {
             }
             return null;
         };
-        doAnswer(answer).when(walletService).credit(any(), any());
+        doAnswer(answer).when(walletService).credit(any(), any(), any());
 
         UUID transactionId = UUID.randomUUID();
         jdbc.update("""
@@ -142,7 +142,7 @@ class KafkaRetryIntegrationTest {
         doAnswer(invocation -> {
             attemptTimes.add(System.currentTimeMillis());
             throw new DataAccessResourceFailureException("database is down");
-        }).when(walletService).credit(any(), any());
+        }).when(walletService).credit(any(), any(), any());
 
         var counter = meterRegistry.find("transaction.event.dlt").tag("reason", "retries_exhausted").counter();
         double dltBefore = counter == null ? 0 : counter.count();

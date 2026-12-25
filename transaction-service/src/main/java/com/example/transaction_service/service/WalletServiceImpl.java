@@ -133,10 +133,10 @@ public class WalletServiceImpl implements WalletService {
     }
 
     /** Условное списание: 0 строк означает недостаток средств или неактивный кошелёк. */
-    public void debit(UUID walletUid, BigDecimal amount) {
-        int updated = wallets.debit(walletUid, amount, now());
+    public void debit(UUID walletUid, UUID userUid, BigDecimal amount) {
+        int updated = wallets.debit(walletUid, userUid, amount, now());
         if (updated == 0) {
-            WalletEntity wallet = wallets.findById(walletUid)
+            WalletEntity wallet = wallets.findByUidAndUserUid(walletUid, userUid)
                     .orElseThrow(() -> new NotFoundException(ErrorCode.WALLET_NOT_FOUND,
                             "Кошелёк не найден: " + walletUid));
             if (!WalletStatus.ACTIVE.equals(wallet.getStatus())) {
@@ -148,10 +148,10 @@ public class WalletServiceImpl implements WalletService {
         }
     }
 
-    public void credit(UUID walletUid, BigDecimal amount) {
-        int updated = wallets.credit(walletUid, amount, now());
+    public void credit(UUID walletUid, UUID userUid, BigDecimal amount) {
+        int updated = wallets.credit(walletUid, userUid, amount, now());
         if (updated == 0) {
-            WalletEntity wallet = wallets.findById(walletUid)
+            WalletEntity wallet = wallets.findByUidAndUserUid(walletUid, userUid)
                     .orElseThrow(() -> new NotFoundException(ErrorCode.WALLET_NOT_FOUND,
                             "Кошелёк не найден: " + walletUid));
             throw new ConflictException(ErrorCode.WALLET_NOT_ACTIVE,

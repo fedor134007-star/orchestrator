@@ -35,9 +35,12 @@ public interface WalletService {
     /** Валюта кошелька (из типа кошелька). */
     String currencyOf(UUID walletUid);
 
-    /** Условное списание; при нехватке средств — {@code ConflictException}. */
-    void debit(UUID walletUid, BigDecimal amount);
+    /**
+     * Условное списание с проверкой владельца (user_uid — ключ шардирования):
+     * запрос уходит только на шард владельца. При нехватке средств — {@code ConflictException}.
+     */
+    void debit(UUID walletUid, UUID userUid, BigDecimal amount);
 
-    /** Зачисление только на активный кошелёк. */
-    void credit(UUID walletUid, BigDecimal amount);
+    /** Зачисление только на активный кошелёк владельца (маршрутизация по user_uid). */
+    void credit(UUID walletUid, UUID userUid, BigDecimal amount);
 }

@@ -47,7 +47,7 @@ public class TransactionTerminalTransition {
     public void finalizeSuccess(TransactionEntity transaction) {
         requirePending(transaction);
         if (transaction.getType() == PaymentType.DEPOSIT) {
-            walletService.credit(transaction.getWalletUid(),
+            walletService.credit(transaction.getWalletUid(), transaction.getUserUid(),
                     transaction.getAmount().subtract(fee(transaction)));
         }
         persist(transaction, TransactionStatus.COMPLETED, null);
@@ -57,7 +57,7 @@ public class TransactionTerminalTransition {
     public void finalizeFailed(TransactionEntity transaction, String failureReason) {
         requirePending(transaction);
         if (transaction.getType() == PaymentType.WITHDRAWAL) {
-            walletService.credit(transaction.getWalletUid(),
+            walletService.credit(transaction.getWalletUid(), transaction.getUserUid(),
                     transaction.getAmount().add(fee(transaction)));
         }
         persist(transaction, TransactionStatus.FAILED, failureReason);
@@ -67,7 +67,7 @@ public class TransactionTerminalTransition {
     public void cancel(TransactionEntity transaction) {
         requirePending(transaction);
         if (transaction.getType() == PaymentType.WITHDRAWAL) {
-            walletService.credit(transaction.getWalletUid(),
+            walletService.credit(transaction.getWalletUid(), transaction.getUserUid(),
                     transaction.getAmount().add(fee(transaction)));
         }
         persist(transaction, TransactionStatus.FAILED, "CANCELLED");

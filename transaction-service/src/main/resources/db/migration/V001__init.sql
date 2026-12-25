@@ -73,7 +73,8 @@ CREATE TABLE outbox_events (
 CREATE INDEX idx_outbox_unsent ON outbox_events (created_at)
     WHERE sent_at IS NULL;
 
-INSERT INTO wallet_types (name, currency_code, status)
-VALUES ('STANDARD', 'USD', 'ACTIVE'),
-       ('SAVINGS', 'USD', 'ACTIVE'),
-       ('STANDARD', 'EUR', 'ACTIVE');
+-- Broadcast-справочник: одинаковые UID и один тип на валюту на всех шардах.
+INSERT INTO wallet_types (uid, name, currency_code, status)
+VALUES ('10000000-0000-0000-0000-000000000001', 'STANDARD', 'USD', 'ACTIVE'),
+       ('10000000-0000-0000-0000-000000000002', 'STANDARD', 'EUR', 'ACTIVE'),
+       ('10000000-0000-0000-0000-000000000003', 'STANDARD', 'RUB', 'ACTIVE');
