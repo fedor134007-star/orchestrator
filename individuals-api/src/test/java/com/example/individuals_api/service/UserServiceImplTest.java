@@ -57,7 +57,7 @@ class UserServiceImplTest {
         TokenResponse tokenResponse = tokenResponse();
 
         when(personsClient.registerPerson(request)).thenReturn(Mono.just(personResponse()));
-        when(keycloakClient.register(request)).thenReturn(Mono.just("keycloak-id"));
+        when(keycloakClient.register(request, USER_UID)).thenReturn(Mono.just("keycloak-id"));
         when(tokenService.login(any(LoginRequest.class))).thenReturn(Mono.just(tokenResponse));
 
         StepVerifier.create(userService.register(request))
@@ -73,7 +73,7 @@ class UserServiceImplTest {
         RegistrationRequest request = request();
 
         when(personsClient.registerPerson(request)).thenReturn(Mono.just(personResponse()));
-        when(keycloakClient.register(request))
+        when(keycloakClient.register(request, USER_UID))
                 .thenReturn(Mono.error(new RuntimeException("Keycloak error")));
         when(personsClient.deletePerson(USER_UID)).thenReturn(Mono.empty());
 
@@ -90,7 +90,7 @@ class UserServiceImplTest {
         RegistrationRequest request = request();
 
         when(personsClient.registerPerson(request)).thenReturn(Mono.just(personResponse()));
-        when(keycloakClient.register(request)).thenReturn(Mono.just("keycloak-id"));
+        when(keycloakClient.register(request, USER_UID)).thenReturn(Mono.just("keycloak-id"));
         when(tokenService.login(any(LoginRequest.class)))
                 .thenReturn(Mono.error(new RuntimeException("Login failed")));
 
@@ -108,7 +108,7 @@ class UserServiceImplTest {
         RegistrationRequest request = request();
 
         when(personsClient.registerPerson(request)).thenReturn(Mono.just(personResponse()));
-        when(keycloakClient.register(request))
+        when(keycloakClient.register(request, USER_UID))
                 .thenReturn(Mono.error(new RuntimeException("Keycloak error")));
         when(personsClient.deletePerson(USER_UID))
                 .thenReturn(Mono.error(new RuntimeException("person-service unavailable")));

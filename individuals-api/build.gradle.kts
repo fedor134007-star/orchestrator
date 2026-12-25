@@ -150,6 +150,7 @@ dependencies {
     // PERSON SERVICE CLIENT (из Nexus): сгенерированный клиент на Spring HTTP Service Clients.
     // OpenFeign не используется — в Spring он считается функционально завершённым.
     implementation("net.example:person-service-client:1.0.0-SNAPSHOT")
+    implementation("net.example:transaction-service-client:1.0.0-SNAPSHOT")
 
 }
 

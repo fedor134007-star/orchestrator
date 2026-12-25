@@ -29,10 +29,12 @@ up:
 	@$(WAIT_CMD)
 	@echo "Nexus is healthy!"
 
-# Публикация клиентского артефакта person-service-client в Nexus.
-# Должна выполняться ДО сборки образа individuals-api: он забирает клиент из Nexus.
+# Публикация клиентских артефактов в Nexus (person-service-client и
+# transaction-service-client). Должна выполняться ДО сборки образа individuals-api:
+# он забирает клиенты из Nexus.
 publish-client:
 	cd persons-service && ./gradlew publish
+	cd transaction-service && ./gradlew publish
 
 build-artifacts:
 	@$(DOCKER_COMPOSE) build persons-service --no-cache

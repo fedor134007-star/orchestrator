@@ -29,13 +29,14 @@
         {
           "name": "user-uid-mapper",
           "protocol": "openid-connect",
-          "protocolMapper": "oidc-hardcoded-claim-mapper",
+          "protocolMapper": "oidc-usermodel-attribute-mapper",
           "config": {
             "claim.name": "user_uid",
-            "claim.value": "",
+            "user.attribute": "user_uid",
             "userinfo.token.claim": "true",
             "id.token.claim": "true",
-            "access.token.claim": "true"
+            "access.token.claim": "true",
+            "jsonType.label": "String"
           }
         }
       ]
@@ -50,6 +51,19 @@
       "serviceAccountsEnabled": true,
       "authorizationServicesEnabled": true,
       "publicClient": false
+    },
+    {
+      "clientId": "transaction-service-gateway",
+      "enabled": true,
+      "secret": "ts-gateway-secret",
+      "publicClient": false,
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "protocol": "openid-connect",
+      "attributes": {
+        "post.logout.redirect.uris": "+"
+      }
     }
   ],
   "users": [
@@ -85,6 +99,14 @@
           "query-users"
         ]
       }
+    },
+    {
+      "username": "service-account-transaction-service-gateway",
+      "enabled": true,
+      "serviceAccountClientId": "transaction-service-gateway",
+      "realmRoles": [
+        "SERVICE"
+      ]
     }
   ],
   "roles": {
@@ -96,6 +118,23 @@
       {
         "name": "ADMIN",
         "description": "Administrator role"
+      },
+      {
+        "name": "SERVICE",
+        "description": "Сервисный доступ между микросервисами"
+      }
+    ]
+  },
+  "components": {
+    "org.keycloak.userprofile.UserProfileProvider": [
+      {
+        "providerId": "declarative-user-profile",
+        "subComponents": {},
+        "config": {
+          "kc.user.profile.config": [
+            "{\"unmanagedAttributePolicy\": \"ENABLED\", \"attributes\": [{\"name\": \"username\", \"displayName\": \"${username}\", \"validations\": {\"length\": {\"min\": 3, \"max\": 255}, \"username-prohibited-characters\": {}, \"up-username-not-idn-homograph\": {}}, \"permissions\": {\"view\": [\"admin\", \"user\"], \"edit\": [\"admin\", \"user\"]}, \"multivalued\": false}, {\"name\": \"email\", \"displayName\": \"${email}\", \"validations\": {\"email\": {}, \"length\": {\"max\": 255}}, \"permissions\": {\"view\": [\"admin\", \"user\"], \"edit\": [\"admin\", \"user\"]}, \"required\": {\"roles\": [\"user\"]}, \"multivalued\": false}, {\"name\": \"firstName\", \"displayName\": \"${firstName}\", \"permissions\": {\"view\": [\"admin\", \"user\"], \"edit\": [\"admin\", \"user\"]}, \"required\": {}, \"multivalued\": false}, {\"name\": \"lastName\", \"displayName\": \"${lastName}\", \"permissions\": {\"view\": [\"admin\", \"user\"], \"edit\": [\"admin\", \"user\"]}, \"required\": {}, \"multivalued\": false}, {\"name\": \"user_uid\", \"displayName\": \"user_uid\", \"permissions\": {\"view\": [\"admin\", \"user\"], \"edit\": [\"admin\", \"user\"]}, \"multivalued\": false}]}"
+          ]
+        }
       }
     ]
   }

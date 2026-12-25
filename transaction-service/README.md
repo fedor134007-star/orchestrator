@@ -1,0 +1,154 @@
+# transaction-service
+
+Микросервис **кошельков и транзакций** платёжной платформы (модуль 3).
+
+## Что делает
+
+| Сценарий | Поведение |
+|---|---|
+| `deposit` | `init` считает условия; `confirm` создаёт `PENDING` + outbox; внешний провайдер присылает `DepositCompleted`; консьюмер зачисляет и переводит в `COMPLETED` |
+| `withdrawal` | `confirm` условно списывает `amount + fee`, создаёт `PENDING` + outbox; результат (`Completed`/`Failed`) обрабатывает консьюмер, при `Failed` деньги возвращаются |
+| `transfer` | Полностью синхронный: debit + credit + `COMPLETED` в одной транзакции |
+
+**Принципы:** `init` не пишет в БД; изменения состояния — только на `confirm`; исходящие события пишутся в `outbox_events` в одной транзакции с доменными изменениями; `confirm` идемпотентен по `Idempotency-Key`; Kafka-сообщения обрабатываются идемпотентно (`SELECT … FOR UPDATE`, переход только из `PENDING`, ack после commit).
+
+## Технологии
+
+Java 25, Spring Boot 4.0.7 (Spring MVC + Spring Data JPA), PostgreSQL 17, Apache Kafka, **Apache ShardingSphere JDBC** (2 шарда), Flyway, OpenAPI Generator (DTO + server interfaces), Testcontainers, JUnit 5, Micrometer/Prometheus, Logback JSON.
+
+## Запуск
+
+Из корня репозитория:
+
+```bash
+make all            # Nexus → публикация клиента → сборка образов → up
+# или, если образы уже собраны:
+docker compose up -d
+```
+
+Сервис слушает **8082** внутри контейнера, наружу проброшен как **8083** (порт 8082 занят persons-service).
+
+Проверка:
+
+```bash
+curl localhost:8083/actuator/health
+curl localhost:8083/actuator/prometheus | head
+```
+
+## Демо
+
+Демо идёт через шлюз **individuals-api** (`localhost:8091`) с пользовательским JWT:
+владелец берётся из claim `user_uid` токена, а в transaction-service шлюз сам
+подписывает вызов сервисным JWT с ролью `SERVICE`. Прямой вызов
+`localhost:8083/api/v1/**` без сервисного токена теперь вернёт 401, с пользовательским — 403.
+
+```bash
+# 1) регистрация пользователя (individuals-api/Keycloak)
+EMAIL="demo-$(date +%s)@test.com"
+TOKEN=$(curl -s -X POST localhost:8091/api/v1/auth/registration \
+  -H 'Content-Type: application/json' \
+  -d "{\"email\":\"$EMAIL\",\"password\":\"Pass1234!\",\"confirmPassword\":\"Pass1234!\",\"firstName\":\"Demo\",\"lastName\":\"User\"}" \
+  | python3 -c "import sys,json;print(json.load(sys.stdin)['accessToken'])")
+AUTH="Authorization: Bearer $TOKEN"
+
+# 2) тип кошелька и создание кошелька (userUid из тела игнорируется — владелец из токена)
+TYPE=$(curl -s localhost:8091/api/v1/wallet-types -H "$AUTH" \
+  | python3 -c "import sys,json;print(next(i['uid'] for i in json.load(sys.stdin)['items'] if i['currencyCode']=='USD'))")
+WALLET=$(curl -s -X POST localhost:8091/api/v1/wallets -H "$AUTH" \
+  -H 'Content-Type: application/json' \
+  -d "{\"walletTypeUid\":\"$TYPE\",\"userUid\":\"00000000-0000-0000-0000-000000000000\"}" \
+  | python3 -c "import sys,json;print(json.load(sys.stdin)['uid'])")
+
+# 3) init — только расчёт
+curl -s -X POST localhost:8091/api/v1/transactions/deposit/init -H "$AUTH" \
+  -H 'Content-Type: application/json' \
+  -d "{\"walletUid\":\"$WALLET\",\"amount\":100}"
+
+# 4) confirm — 201, PENDING + outbox; ключ идемпотентности 16–64 символа
+TX=$(curl -s -X POST localhost:8091/api/v1/transactions/deposit/confirm -H "$AUTH" \
+  -H 'Content-Type: application/json' \
+  -d "{\"walletUid\":\"$WALLET\",\"amount\":100,\"idempotencyKey\":\"demo-key-00000001\"}" \
+  | python3 -c "import sys,json;print(json.load(sys.stdin)['transactionId'])")
+
+# 5) читаем результат: эмулятор обрабатывает платёж за ~3 секунды, опрашиваем статус
+for i in $(seq 1 20); do
+  STATUS=$(curl -s localhost:8091/api/v1/transactions/$TX/status -H "$AUTH" \
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['status'])")
+  [ "$STATUS" = "COMPLETED" ] && break
+  sleep 1
+done
+curl -s localhost:8091/api/v1/transactions/$TX/status -H "$AUTH"
+curl -s localhost:8091/api/v1/wallets/$WALLET -H "$AUTH"
+```
+
+Ожидаемо: `PENDING` сразу после confirm и `COMPLETED` с зачисленным балансом через ~3 секунды.
+Для кошелька нужен валидный UUID `userUid` в теле запроса (требование DTO), но шлюз
+перезаписывает его значением из токена — в примере передан нулевой UUID-заглушка.
+
+## Отправка PaymentStatusUpdated вручную (без эмулятора)
+
+Результат платежа приходит из общей темы `payment.status.updated` в формате Avro
+(схема — [`src/main/avro/payment-status-updated.avsc`](src/main/avro/payment-status-updated.avsc),
+Schema Registry — Apicurio, контейнер `schema-registry`, порт 8086). Сообщение
+публикуется с **ключом = transactionUid**, а `globalId` схемы берётся из реестра
+(он не гарантированно равен 1 — скрипт запрашивает фактический id при каждой отправке).
+
+```bash
+# TX — конкретный transactionUid из шага confirm (или из БД нужного шарда)
+# Эмулятор останавливаем, чтобы результат пришёл только от ручной отправки:
+docker compose stop payment-provider-emulator
+
+docker compose run --rm --no-deps payment-provider-emulator \
+  python -u /app/send_payment_status.py "$TX" SUCCESS 100
+# вывод: published payment.status.updated: key=<TX> schemaId=<фактический globalId> status=SUCCESS amount=100
+
+# Проверка результата через API (работает для любого шарда):
+curl -s localhost:8091/api/v1/transactions/$TX/status -H "$AUTH"
+# для FAILED: python ... "$TX" FAILED 100 INSUFFICIENT_FUNDS_EXTERNAL
+```
+
+При необходимости фактический идентификатор схемы можно посмотреть отдельно:
+
+```bash
+curl -s "http://localhost:8086/apis/registry/v2/groups/default/artifacts/payment.status.updated-value/versions/latest" \
+  | python3 -c "import sys,json;d=json.load(sys.stdin);print('globalId=', d['globalId'])"
+```
+
+Скрипт сам кодирует Avro, формирует `0x00 + globalId (8 байт BE) + payload` и публикует
+сообщение в Kafka. После ручной отправки `PENDING` меняется на `COMPLETED` (для deposit)
+или `FAILED` (при `status=FAILED`); шард операции определяется по `transactionUid`,
+поэтому проверять нужно через API, а не только по `shard0`.
+
+Невалидные события (неизвестный transactionId, TRANSFER, неверный итог) уходят в
+`payment.status.updated.dlt`; транзиентные ошибки ретраятся 3 попытки с паузами 2с и 4с.
+
+## Тесты
+
+```bash
+cd transaction-service && ./gradlew test
+```
+
+Интеграционные тесты: Testcontainers PostgreSQL + встроенный Kafka + MockMvc — сценарии кошельков (в т.ч. уникальность и гонки), init без записи, deposit/withdrawal через Kafka, комиссии (в т.ч. ненулевая ставка депозита), возврат при `Failed`, transfer, идемпотентность и гонки confirm, отмена, коды ошибок, метрики, DLT и ретраи; отдельный класс — с реальными двумя БД (`ShardingIntegrationTest`) и прямой сверкой размещения записей по шардам.
+
+## Шардирование
+
+`ShardingConfig` поднимает ShardingSphere поверх двух баз (`shard0`, `shard1`):
+
+| Таблица | Ключ маршрутизации |
+|---|---|
+| `wallet_types` | `uid` |
+| `wallets` | `user_uid` |
+| `transactions` | `user_uid` |
+| `outbox_events` | `user_uid` |
+
+Flyway накатывается на каждый шард отдельно. Межшардовые FK сняты (`V002`): ссылочная целостность между таблицами разных баз проверяется приложением.
+
+## Диаграммы
+
+- общие: [`../docs/sequences/08-10`](../docs/sequences/) — deposit / withdrawal / transfer;
+- сервисные: [`docs/`](docs/) — C4, компоненты, блок-схема, модель данных, статусы.
+
+## Известные ограничения
+
+- outbox-паблишер использует `FOR UPDATE` (SKIP LOCKED не проходит парсер ShardingSphere);
+- перевод между шардами идёт через XA-транзакцию (Atomikos) — несмотря на это, recovery-джоб на всякий случай компенсирует незавершённые ноги.

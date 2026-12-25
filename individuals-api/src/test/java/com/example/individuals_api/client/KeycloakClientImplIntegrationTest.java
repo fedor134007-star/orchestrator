@@ -70,7 +70,7 @@ class KeycloakClientImplIntegrationTest {
         RegistrationRequest request = createRegistrationRequest("register@test.com");
 
         // when
-        var resultMono = keycloakClient.register(request);
+        var resultMono = keycloakClient.register(request, java.util.UUID.randomUUID());
 
         // then
         StepVerifier.create(resultMono)
@@ -86,7 +86,7 @@ class KeycloakClientImplIntegrationTest {
     void shouldLoginSuccessfully() {
         // given
         RegistrationRequest regRequest = createRegistrationRequest("login@test.com");
-        keycloakClient.register(regRequest).block(Duration.ofSeconds(10));
+        keycloakClient.register(regRequest, java.util.UUID.randomUUID()).block(Duration.ofSeconds(10));
 
         LoginRequest loginRequest = new LoginRequest();
         loginRequest.setEmail(regRequest.getEmail());
@@ -111,7 +111,7 @@ class KeycloakClientImplIntegrationTest {
     void shouldRefreshTokenSuccessfully() {
         // given
         RegistrationRequest regRequest = createRegistrationRequest("refresh@test.com");
-        keycloakClient.register(regRequest).block(Duration.ofSeconds(10));
+        keycloakClient.register(regRequest, java.util.UUID.randomUUID()).block(Duration.ofSeconds(10));
 
         LoginRequest loginRequest = new LoginRequest();
         loginRequest.setEmail(regRequest.getEmail());
@@ -139,7 +139,7 @@ class KeycloakClientImplIntegrationTest {
     void shouldGetCurrentUserSuccessfully() {
         // given
         RegistrationRequest regRequest = createRegistrationRequest("current@test.com");
-        String userId = keycloakClient.register(regRequest).block(Duration.ofSeconds(10));
+        String userId = keycloakClient.register(regRequest, java.util.UUID.randomUUID()).block(Duration.ofSeconds(10));
 
         // when
         var resultMono = keycloakClient.getCurrentUser(userId);
@@ -180,7 +180,7 @@ class KeycloakClientImplIntegrationTest {
         RegistrationRequest regRequest = createRegistrationRequest("lifecycle@test.com");
 
         // Registration
-        String userId = keycloakClient.register(regRequest).block(Duration.ofSeconds(10));
+        String userId = keycloakClient.register(regRequest, java.util.UUID.randomUUID()).block(Duration.ofSeconds(10));
         assertThat(userId).isNotBlank();
 
         // Login
